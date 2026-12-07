@@ -32,31 +32,47 @@ Rules:
 - **Files**: `src/components/organiser/TieManagerScreen.tsx`, `src/lib/tieDecisionEngine.ts`, `src/lib/tieBreakerEngine.ts`, `sql/17.8.3-tie-method-lock-reopen.sql`
 - **Change**: Support the 4 tie methods: Countback (recommended for 2 tied for 1st), Olympic trim (warn under 5 judges; recommended only with 5+ judges), Re-compete (recommended for 3+ tied), and Shared places. Make "Recommended" a visual tag only (never forced). Each confirmation dialog must explain what the method does, show ranks before and after, and state "This cannot be changed after you confirm." Lock the method once confirmed, allowing only a logged reopen with a written reason (3–300 chars) for a published round; write `sql/17.8.3-tie-method-lock-reopen.sql` for owner to run.
 - **Check**: `npm run build` and `npm run lint` + owner runs `sql/17.8.3-tie-method-lock-reopen.sql`; Phone test: open Tie Manager, check recommendation tags, preview before/after ranks, confirm a method, verify it is locked, and test Reopen requiring a 3–300 char reason.
-- **Status**: WAITING FOR OWNER TEST
+- **Status**: DONE (organiser side accepted by owner; judge Re-compete screen remains in Step 13)
 
 ## Step 4A — One device per judge
 - **Files**: `src/lib/supabase.ts`, `src/lib/syncEngine.ts`, `src/App.tsx`, `src/components/auth/AuthScreen.tsx`, `src/components/judge/JudgeLobby.tsx`, `src/components/judge/ScoringPanel.tsx`
 - **Change**: When any judge RPC call returns `unauthorized` (session replaced on another device), route through one centralized handler that clears the local judge session, returns to the sign-in screen, and shows `"Signed in on another device. Please sign in again."` with no raw error codes shown to the judge. (Database part already applied by owner; no SQL changed or run.)
 - **Check**: `npm run build` and `npm run lint`; Phone test: sign in as the same judge on two phones, verify the first phone clears its local session, returns to the sign-in screen, and shows `"Signed in on another device. Please sign in again."` with no raw error code.
-- **Status**: WAITING FOR OWNER TEST
+- **Status**: DONE (owner ran one-device trigger SQL — check all true; app part passed phone test)
 
-## Step 5: End Event Blockers (Client + Server RPC)
-- **Files**: `src/components/organiser/tabs/LiveTab.tsx`, `src/components/organiser/OrganiserDashboard.tsx`, `src/lib/supabase.ts`, `src/lib/tieDecisionEngine.ts`, `sql/17.8.2-end-event-blockers.sql`
-- **Change**: Block End Event when a tie touches a prize place, an absence request is pending, a tie round is open / closed-not-published / stale, or any participant has neither full marks nor a confirmed absence. Allow ending when ties are below prize places (shared) or participants only have judge-side Not Ready tags. Enforce the same checks on the server RPC and return the list of blockers; write `sql/17.8.2-end-event-blockers.sql` for owner to run.
-- **Check**: `npm run build` and `npm run lint` + owner runs `sql/17.8.2-end-event-blockers.sql`; Phone test: tap End Event with a pending absence, unscored participant, or prize-place tie and verify the exact blocker list prevents ending.
-- **Status**: TODO
+## Step 5: End Event Blockers (Server-Authoritative)
+- **Files**: `src/components/organiser/tabs/LiveTab.tsx`, `src/lib/supabase.ts`, `sql/17.8.2-end-event-blockers-part-a.sql`, `sql/17.8.2-end-event-blockers-part-b.sql` *(no `eventRules.ts` change, no `OrganiserDashboard.tsx` change, no client-side end-check logic)*
+- **Change**:
+  1. **Server decides all blockers**: Remove the client-side end-check logic from `LiveTab.tsx`. When ending an event, the app sends the request to the server and shows only the blockers the server returns.
+  2. **Blocker rules (server-side)**: Block ending an event while any of these is true:
+     - a tie touches a prize place (`tied_rank <= organizations.prize_places`, where `prize_places` is 3 or 5, default 3)
+     - an absence request is pending
+     - a tie round is open, closed (not published), or stale
+     - an active participant does not have full marks and is not confirmed Absent (**"Full marks"** = every active participant has a score from every assigned judge; a real zero counts; confirmed Absent is excluded; Not Ready is ignored)
+     Allow ending when ties are below prize places (shared) or participants only have judge-side Not Ready tags.
+  3. **Latest RPC definitions & diff**: Before writing SQL, start strictly from the latest live definitions in `sql/` (`public.org_update` in `sql/17.7.0-tie-management.sql` and `public.event_update` in `sql/15.10-stage1-security-lock.sql`), replace only those latest versions, and show the exact diff.
+  4. **Two-part SQL (each with its own verification check, run by owner)**:
+     - **Part A (`sql/17.8.2-end-event-blockers-part-a.sql`)**: add `organizations.prize_places` column (default 3, check in `(3, 5)`), persist it in `public.org_update`, and create the blocker check function (`public._fj_check_event_end_blockers`), plus Part A verification query.
+     - **Part B (`sql/17.8.2-end-event-blockers-part-b.sql`)**: update `public.event_update` (based on its latest definition in `sql/15.10-stage1-security-lock.sql`) to run the blocker check when ending an event and return the list of blockers, plus Part B verification query.
+  5. **Proposed blocker wording (pending owner approval before any code/SQL is written)**:
+     - `"A tie touches a prize place"`
+     - `"An absence request is pending"`
+     - `"A tie round is open, closed, or stale"`
+     - `"Some participants are missing marks or confirmed absence"`
+- **Check**: Owner approves blocker wording and gives `PROCEED`; owner runs Part A and Part B SQL verification checks; `npm run build` and `npm run lint`; Phone test: tap End Event with a pending absence, missing mark, open/closed/stale tie round, or prize-place tie and confirm the server blocks ending and displays the returned blockers, while real zero scores, confirmed Absent, Not Ready tags, and ties below prize places allow ending.
+- **Status**: DONE (accepted by owner after phone test)
 
 ## Step 6: Shared 1st Place Permission & Continuous vs Standard Prompt
 - **Files**: `src/components/organiser/TieManagerScreen.tsx`, `src/lib/tieDecisionEngine.ts`, `src/lib/tieBreakerEngine.ts`, `sql/17.8.4-shared-first-mode.sql`
 - **Change**: Require explicit organiser permission for Shared 1st, then ask each time whether the next place is 2nd (continuous: two 1sts, one 2nd, one 3rd) or 3rd (standard: two 1sts, no 2nd, one 3rd). Display the resulting rank table and require organiser confirmation; write `sql/17.8.4-shared-first-mode.sql` for owner to run.
 - **Check**: `npm run build` and `npm run lint` + owner runs `sql/17.8.4-shared-first-mode.sql`; Phone test: create a tie for 1st, choose Shared places, test choosing "2nd" vs "3rd", verify the preview ranks match, and confirm.
-- **Status**: TODO
+- **Status**: WAITING FOR OWNER TEST
 
-## Step 7: Ties Below Prize Places (Auto-Share with Warning)
-- **Files**: `src/components/organiser/TieManagerScreen.tsx`, `src/components/organiser/tabs/LiveTab.tsx`, `src/lib/tieDecisionEngine.ts`, `src/lib/tieBreakerEngine.ts`
-- **Change**: Allow ties strictly below the configured prize places (e.g., 4th+ when Prize places = 3, or 6th+ when Prize places = 5) to share their place automatically while displaying a clear warning notice to the organiser (without blocking End Event).
-- **Check**: `npm run build` and `npm run lint`; Phone test: create a tie for 4th place in a 3-prize event, confirm the warning appears and End Event succeeds with shared 4th place.
-- **Status**: TODO
+## Step 7: Ties Below Prize Places (Warning Only)
+- **Files**: `src/components/organiser/tabs/LiveTab.tsx`
+- **Change**: Show the approved warning after End Session succeeds only when `shared_group_count > 0` (`"Ties below the top 3 places were shared automatically."`, or `"Ties below the top 5 places were shared automatically."` when Prize places = 5). Do not show it when no lower ties were shared. Automatic sharing of ties below prize places is already done in Step 5 (`public.tie_event_close_shared`).
+- **Check**: `npm run build` and `npm run lint`; Phone test: end an event with a tie below prize places and confirm the exact warning appears; end an event without lower ties and confirm no warning appears.
+- **Status**: WAITING FOR OWNER TEST
 
 ## Step 8: Standard vs Continuous Ranking Rules
 - **Files**: `src/lib/tieBreakerEngine.ts`, `src/lib/tieBreakerEngine.worker.ts`, `src/lib/tieDecisionEngine.ts`, `src/lib/projector/projectorRanking.ts`

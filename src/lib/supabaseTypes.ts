@@ -92,6 +92,8 @@ export interface TieRoundPlacement {
   grade_count?: number;
 }
 
+export type SharedFirstMode = 'continuous' | 'standard';
+
 export interface TieRoundResultPayload {
   rule?: TieRoundRule;
   tied_rank?: number;
@@ -99,6 +101,7 @@ export interface TieRoundResultPayload {
   resolved?: boolean;
   still_tied?: boolean;
   low_judge_warning?: boolean;
+  shared_first_mode?: SharedFirstMode;
   submitted_judge_count?: number;
   total_grades?: number;
   placements?: TieRoundPlacement[];

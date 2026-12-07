@@ -53,7 +53,6 @@ import {
   isNoticeRead,
 } from '../../../lib/announcements';
 import {
-  evaluateEndEventRules,
   evaluatePreFlightRules,
   type PreFlightMissingFieldsMeta,
   type PreFlightUnassignedJudgesMeta,
@@ -910,6 +909,19 @@ export function LiveTab({
     evaluation: RuleEvaluation;
   } | null>(null);
   const [confirmingEvent, setConfirmingEvent] = useState<SupabaseEvent | null>(null);
+  const [endBlockers, setEndBlockers] = useState<string[]>([]);
+  const [isCheckingEndBlockers, setIsCheckingEndBlockers] = useState(false);
+  const [isEndingEvent, setIsEndingEvent] = useState(false);
+  const [, setLastSharedCloseResult] = useState<{
+    eventId: string;
+    sharedGroupCount: number;
+    sharedRounds: Array<{
+      round_id: string;
+      group_key: string;
+      tied_rank: number;
+      tied_participant_ids: string[];
+    }>;
+  } | null>(null);
   const [confirmingAbsence, setConfirmingAbsence] = useState<ParticipantAbsence | null>(null);
   const [unlockConfirmEvent, setUnlockConfirmEvent] = useState<SupabaseEvent | null>(null);
   const [progressEventId, setProgressEventId] = useState<string | null>(null);
@@ -921,6 +933,7 @@ export function LiveTab({
   const readErrorRef = useRef<string | null>(null);
   const loadRequestIdRef = useRef(0);
   const tieLoadRequestIdRef = useRef(0);
+  const endCheckReqIdRef = useRef(0);
 
   useEffect(() => {
     readErrorRef.current = readError;
@@ -1112,6 +1125,7 @@ export function LiveTab({
             setPreFlightDialog(null);
           } else if (confirmingEvent) {
             setConfirmingEvent(null);
+            setEndBlockers([]);
           } else if (unlockConfirmEvent) {
             setUnlockConfirmEvent(null);
           } else if (isAlertsOpen) {
@@ -1337,6 +1351,7 @@ export function LiveTab({
   const handleOpenEndConfirm = useCallback(
     (event: SupabaseEvent, e: React.MouseEvent) => {
       e.stopPropagation();
+      setEndBlockers([]);
       setConfirmingEvent(event);
       // Non-blocking background refresh while online so late ballots update live inside the dialog
       if (typeof navigator === 'undefined' || navigator.onLine) {
@@ -1359,29 +1374,66 @@ export function LiveTab({
   );
 
   const handleConfirmEndSession = async () => {
-    if (!confirmingEvent) return;
-    const totalSec = computeEventElapsedSeconds(confirmingEvent);
+    if (!confirmingEventLive || isEndingEvent || isCheckingEndBlockers || endBlockers.length > 0) return;
+    const targetEvent = confirmingEventLive;
+    const totalSec = computeEventElapsedSeconds(targetEvent);
+    const actorLabel = organization.name ? `${organization.name} Organiser` : 'Organiser';
+    setIsEndingEvent(true);
     try {
-      await dbService.updateEventStatus(confirmingEvent.id, 'ended');
-      await dbService.updateEvent(confirmingEvent.id, {
-        elapsed_seconds: totalSec,
-        started_at: null,
+      const closeRes = await dbService.closeEventWithSharedTies(targetEvent.id, actorLabel);
+      setLastSharedCloseResult({
+        eventId: targetEvent.id,
+        sharedGroupCount: closeRes.shared_group_count,
+        sharedRounds: closeRes.shared_rounds,
       });
+      if (closeRes.shared_group_count > 0) {
+        const prizePlaces = organization.prize_places === 5 ? 5 : 3;
+        showToast(
+          prizePlaces === 5
+            ? 'Ties below the top 5 places were shared automatically.'
+            : 'Ties below the top 3 places were shared automatically.',
+          'warning',
+          5000
+        );
+      }
+      const closedEvent = closeRes.event;
       setEvents((prev) =>
         prev.map((item) =>
-          item.id === confirmingEvent.id
-            ? { ...item, status: 'ended', elapsed_seconds: totalSec, started_at: null }
+          item.id === targetEvent.id
+            ? closedEvent
+              ? { ...item, ...closedEvent }
+              : { ...item, status: 'ended', elapsed_seconds: totalSec, started_at: null }
             : item
         )
       );
+      setTieRefreshTick((n) => n + 1);
+      setConfirmingEvent(null);
+      setEndBlockers([]);
     } catch (err: any) {
+      if (err?.code === 'end_event_blocked') {
+        const blockers = Array.isArray(err?.blockers)
+          ? err.blockers.map((b: unknown) => String(b)).filter(Boolean)
+          : [];
+        setEndBlockers(blockers);
+        if (Array.isArray(err?.shared_rounds) && err.shared_rounds.length > 0) {
+          setLastSharedCloseResult({
+            eventId: targetEvent.id,
+            sharedGroupCount: Number(err?.shared_group_count) || err.shared_rounds.length,
+            sharedRounds: err.shared_rounds,
+          });
+          setTieRefreshTick((n) => n + 1);
+        }
+        return;
+      }
       const code = parseOrgEnforcementError(err);
       if (!code) {
         console.error('Failed to end session:', err);
         showToast(err?.message || 'Failed to end session.', 'error');
       }
-    } finally {
       setConfirmingEvent(null);
+      setEndBlockers([]);
+    } finally {
+      setIsEndingEvent(false);
     }
   };
 
@@ -1538,21 +1590,41 @@ export function LiveTab({
     return participant.name;
   };
 
-  // End-of-event check derived synchronously from cached state (live-updates if background sync completes)
   const confirmingEventLive = useMemo(() => {
     if (!confirmingEvent) return null;
     return events.find((e) => e.id === confirmingEvent.id) || confirmingEvent;
   }, [confirmingEvent, events]);
 
-  const endCheckEvaluation = useMemo(() => {
-    if (!confirmingEventLive) return null;
-    return evaluateEndEventRules({
-      event: confirmingEventLive,
-      orgJudges: judges,
-      orgParticipants: allParticipants,
-      eventScores: scoresByEvent.get(confirmingEventLive.id) || [],
-    });
-  }, [confirmingEventLive, judges, allParticipants, scoresByEvent]);
+  useEffect(() => {
+    if (!confirmingEvent?.id) {
+      setEndBlockers([]);
+      setIsCheckingEndBlockers(false);
+      return;
+    }
+    const eventId = confirmingEvent.id;
+    const reqId = ++endCheckReqIdRef.current;
+    let cancelled = false;
+    setIsCheckingEndBlockers(true);
+
+    dbService
+      .checkEventEndBlockers(eventId)
+      .then((blockers) => {
+        if (cancelled || reqId !== endCheckReqIdRef.current) return;
+        setEndBlockers(blockers);
+      })
+      .catch(() => {
+        // Keep last known blockers on transient read error; server enforces on End tap
+      })
+      .finally(() => {
+        if (!cancelled && reqId === endCheckReqIdRef.current) {
+          setIsCheckingEndBlockers(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [confirmingEvent?.id, tieRefreshTick, tieSummaryByEvent]);
 
   const progressEvent = useMemo(() => {
     if (!progressEventId) return null;
@@ -2047,15 +2119,17 @@ export function LiveTab({
         )}
 
       {/* ======================================================== */}
-      {/* END-OF-EVENT CHECK MODAL (Portaled z-[145], Warn-only)   */}
+      {/* END-OF-EVENT CONFIRMATION MODAL (Portaled z-[145])       */}
       {/* ======================================================== */}
       {confirmingEventLive &&
-        endCheckEvaluation &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             className="fixed inset-0 z-[145] bg-black/75 flex items-center justify-center p-4 animate-in fade-in duration-150 motion-reduce:animate-none pointer-events-auto"
-            onClick={() => setConfirmingEvent(null)}
+            onClick={() => {
+              setConfirmingEvent(null);
+              setEndBlockers([]);
+            }}
           >
             <div
               role="dialog"
@@ -2065,13 +2139,7 @@ export function LiveTab({
               className="bg-white dark:bg-zinc-950 border border-stone-200 dark:border-zinc-800 rounded-2xl max-w-md w-full max-h-[90vh] flex flex-col p-5 shadow-2xl"
             >
               <div className="flex items-start gap-3 shrink-0">
-                <div
-                  className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
-                    endCheckEvaluation.hasWarnings
-                      ? 'bg-amber-500/10 border-amber-500/20 text-amber-600 dark:text-amber-400'
-                      : 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400'
-                  }`}
-                >
+                <div className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400">
                   <AlertTriangle className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
@@ -2085,78 +2153,23 @@ export function LiveTab({
               </div>
 
               <div className="mt-4 space-y-3 overflow-y-auto overscroll-contain pr-0.5 flex-1 min-h-0">
-                {/* Ballot Completeness Summary */}
-                <div className="p-3 rounded-xl bg-stone-50 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs lg:text-sm font-bold text-stone-900 dark:text-white">
-                      Ballots submitted: {endCheckEvaluation.completedBallots} of{' '}
-                      {endCheckEvaluation.totalBallots} done
-                    </span>
-                  </div>
-                  {endCheckEvaluation.perJudgeProgress.length > 0 && (
-                    <div className="max-h-28 overflow-y-auto overscroll-contain space-y-1 pt-1 border-t border-stone-200/70 dark:border-zinc-800">
-                      {endCheckEvaluation.perJudgeProgress.map((jp) => (
-                        <div
-                          key={jp.judgeId}
-                          className="flex items-center justify-between gap-2 text-[11px] lg:text-xs text-stone-600 dark:text-zinc-300"
+                {/* Server-returned End Event Blockers */}
+                {endBlockers.length > 0 && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 space-y-2"
+                  >
+                    <ul className="space-y-1.5">
+                      {endBlockers.map((blocker, idx) => (
+                        <li
+                          key={`${idx}-${blocker}`}
+                          className="flex items-start gap-2 text-xs lg:text-sm font-semibold text-rose-700 dark:text-rose-300 leading-snug"
                         >
-                          <span className="truncate font-medium">{jp.judgeName}</span>
-                          <span className="font-mono font-bold tabular-nums shrink-0 text-stone-800 dark:text-zinc-200">
-                            {jp.scoredCount}/{jp.totalParticipants}
-                          </span>
-                        </div>
+                          <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                          <span>{blocker}</span>
+                        </li>
                       ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Unscored Participants List */}
-                {endCheckEvaluation.unscoredParticipants.length > 0 && (
-                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2">
-                    <div className="text-xs lg:text-sm font-bold text-amber-800 dark:text-amber-300">
-                      Unscored participants ({endCheckEvaluation.unscoredParticipants.length})
-                    </div>
-                    <div className="max-h-36 overflow-y-auto overscroll-contain rounded-lg bg-white/75 dark:bg-zinc-900/75 border border-amber-500/20 divide-y divide-amber-500/10">
-                      {endCheckEvaluation.unscoredParticipants.map((item) => (
-                        <div
-                          key={item.id}
-                          className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] lg:text-xs"
-                        >
-                          <span className="font-semibold text-stone-900 dark:text-white truncate">
-                            {getParticipantDisplayName(item.participant, confirmingEventLive)}
-                          </span>
-                          <span className="font-mono text-amber-700 dark:text-amber-300 shrink-0 tabular-nums">
-                            0 of {item.requiredCount} judges
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* Partially Scored Participants List */}
-                {endCheckEvaluation.partialParticipants.length > 0 && (
-                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-2">
-                    <div className="text-xs lg:text-sm font-bold text-amber-800 dark:text-amber-300">
-                      Partially scored participants ({endCheckEvaluation.partialParticipants.length})
-                    </div>
-                    <div className="max-h-36 overflow-y-auto overscroll-contain rounded-lg bg-white/75 dark:bg-zinc-900/75 border border-amber-500/20 divide-y divide-amber-500/10">
-                      {endCheckEvaluation.partialParticipants.map((item) => (
-                        <div key={item.id} className="px-2.5 py-1.5 space-y-0.5 text-[11px] lg:text-xs">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-stone-900 dark:text-white truncate">
-                              {getParticipantDisplayName(item.participant, confirmingEventLive)}
-                            </span>
-                            <span className="font-mono text-amber-700 dark:text-amber-300 shrink-0 tabular-nums">
-                              {item.scoredCount} of {item.requiredCount} judges
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-stone-600 dark:text-zinc-400 leading-snug">
-                            Missing: {item.missingJudges.map((j) => j.name).join(', ')}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+                    </ul>
                   </div>
                 )}
 
@@ -2181,17 +2194,21 @@ export function LiveTab({
                 <button
                   type="button"
                   autoFocus
-                  onClick={() => setConfirmingEvent(null)}
+                  onClick={() => {
+                    setConfirmingEvent(null);
+                    setEndBlockers([]);
+                  }}
                   className="w-full min-h-[44px] py-2.5 px-4 rounded-xl font-bold text-xs lg:text-sm bg-stone-100 hover:bg-stone-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-stone-800 dark:text-zinc-100 transition-colors cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
+                  disabled={isEndingEvent || isCheckingEndBlockers || endBlockers.length > 0}
                   onClick={handleConfirmEndSession}
-                  className="w-full min-h-[44px] py-2.5 px-4 rounded-xl font-bold text-xs lg:text-sm bg-rose-600 hover:bg-rose-500 text-white active:scale-[0.98] transition-[transform,colors] motion-reduce:transition-none cursor-pointer"
+                  className="w-full min-h-[44px] py-2.5 px-4 rounded-xl font-bold text-xs lg:text-sm bg-rose-600 hover:bg-rose-500 text-white active:scale-[0.98] transition-[transform,colors] motion-reduce:transition-none cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {endCheckEvaluation.hasWarnings ? 'End anyway' : 'End Session'}
+                  End Session
                 </button>
               </div>
             </div>

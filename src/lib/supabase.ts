@@ -346,6 +346,7 @@ function isServerRejectionError(err: any): boolean {
     err?.code === 'unauthorized' ||
     err?.code === 'forbidden' ||
     err?.code === 'ROSTER_LOCKED' ||
+    err?.code === 'end_event_blocked' ||
     err?.code === 'rpc_unavailable' ||
     err?.code === 'not_found' ||
     err?.code === '42501' ||
@@ -464,6 +465,9 @@ export async function callSecuredWriteRpc<T = any>(
     }
     const err = new Error(msg);
     (err as any).code = errCode === 'ROSTER_LOCKED' ? 'ROSTER_LOCKED' : errCode;
+    if (Array.isArray(res?.blockers)) {
+      (err as any).blockers = res.blockers.map((b: unknown) => String(b));
+    }
     throw err;
   }
 
@@ -1470,15 +1474,24 @@ export const dbService = {
       updated_at: new Date().toISOString(),
     });
 
+    const isEndingEvent =
+      updates.status !== undefined &&
+      String(updates.status).toLowerCase() === 'ended';
+    const deferCacheWrite =
+      isEndingEvent && isSupabaseConfigured() && isOnlineNavigator();
+
     // 1. OPTIMISTIC WRITE: Save to local cache immediately & notify UI
-    if (idx !== -1) {
-      events[idx] = updated;
-    } else {
-      events.unshift(updated);
-    }
-    saveCache(STORAGE_KEYS.EVENTS, events, false);
-    if (updated.org_id) {
-      invalidateCache(`${STORAGE_KEYS.EVENTS}_${updated.org_id.toUpperCase()}`);
+    // Skip optimistic write when ending an event online so the server decides blockers first.
+    if (!deferCacheWrite) {
+      if (idx !== -1) {
+        events[idx] = updated;
+      } else {
+        events.unshift(updated);
+      }
+      saveCache(STORAGE_KEYS.EVENTS, events, false);
+      if (updated.org_id) {
+        invalidateCache(`${STORAGE_KEYS.EVENTS}_${updated.org_id.toUpperCase()}`);
+      }
     }
 
     // 2. BACKGROUND CLOUD SYNC
@@ -1502,11 +1515,31 @@ export const dbService = {
         if (syncedRow) {
           const synced = normalizeEvent({ ...syncedRow, is_archived: updated.is_archived });
           const currentEvents = loadCache<SupabaseEvent>(STORAGE_KEYS.EVENTS, []);
+          const hasExisting = currentEvents.some((e) => e.id === synced.id);
           saveCache(
             STORAGE_KEYS.EVENTS,
-            currentEvents.map((e) => (e.id === synced.id ? synced : e)),
-            true
+            hasExisting
+              ? currentEvents.map((e) => (e.id === synced.id ? synced : e))
+              : [synced, ...currentEvents],
+            !deferCacheWrite
           );
+          if (deferCacheWrite && synced.org_id) {
+            invalidateCache(`${STORAGE_KEYS.EVENTS}_${synced.org_id.toUpperCase()}`);
+          }
+          notifyCloudSync('Event');
+        } else if (deferCacheWrite) {
+          const currentEvents = loadCache<SupabaseEvent>(STORAGE_KEYS.EVENTS, []);
+          const hasExisting = currentEvents.some((e) => e.id === updated.id);
+          saveCache(
+            STORAGE_KEYS.EVENTS,
+            hasExisting
+              ? currentEvents.map((e) => (e.id === updated.id ? updated : e))
+              : [updated, ...currentEvents],
+            false
+          );
+          if (updated.org_id) {
+            invalidateCache(`${STORAGE_KEYS.EVENTS}_${updated.org_id.toUpperCase()}`);
+          }
           notifyCloudSync('Event');
         }
       } catch (err: any) {
@@ -1520,17 +1553,19 @@ export const dbService = {
           (err?.details && String(err.details).includes('ROSTER_LOCKED'))
         );
 
-        // If ROSTER_LOCKED, unauthorized, or any server-returned error: roll cache back and rethrow
+        // If ROSTER_LOCKED, end_event_blocked, unauthorized, or any server-returned error: roll cache back and rethrow
         if (isServerRejectionError(err) || Boolean(err?.code) || isRosterLocked) {
-          const currentEvents = loadCache<SupabaseEvent>(STORAGE_KEYS.EVENTS, []);
-          if (existing) {
-            const rollbackList = currentEvents.map((e) => (e.id === eventId ? existing : e));
-            saveCache(STORAGE_KEYS.EVENTS, rollbackList, false);
-          } else {
-            const rollbackList = currentEvents.filter((e) => e.id !== eventId);
-            saveCache(STORAGE_KEYS.EVENTS, rollbackList, false);
+          if (!deferCacheWrite) {
+            const currentEvents = loadCache<SupabaseEvent>(STORAGE_KEYS.EVENTS, []);
+            if (existing) {
+              const rollbackList = currentEvents.map((e) => (e.id === eventId ? existing : e));
+              saveCache(STORAGE_KEYS.EVENTS, rollbackList, false);
+            } else {
+              const rollbackList = currentEvents.filter((e) => e.id !== eventId);
+              saveCache(STORAGE_KEYS.EVENTS, rollbackList, false);
+            }
           }
-          if (updated.org_id && err?.code !== 'unauthorized') {
+          if (updated.org_id && err?.code !== 'unauthorized' && err?.code !== 'end_event_blocked') {
             this.getEvents(updated.org_id, true).catch(() => {});
           }
           throw err;
@@ -1549,6 +1584,120 @@ export const dbService = {
     }
 
     return updated;
+  },
+
+  async checkEventEndBlockers(eventId: string): Promise<string[]> {
+    const res = (await callSecuredReadRpc('event_end_check', {
+      p_event_id: eventId,
+    })) as unknown as { ok?: boolean; blockers?: unknown[] };
+    return Array.isArray(res?.blockers)
+      ? res.blockers.map((b) => String(b)).filter(Boolean)
+      : [];
+  },
+
+  async closeEventWithSharedTies(
+    eventId: string,
+    actorLabel: string = 'Organiser'
+  ): Promise<{
+    event: SupabaseEvent | null;
+    event_closed: boolean;
+    shared_group_count: number;
+    shared_rounds: Array<{
+      round_id: string;
+      group_key: string;
+      tied_rank: number;
+      tied_participant_ids: string[];
+    }>;
+  }> {
+    const token = getStoredSessionToken() || '';
+    if (!token) {
+      eventBus.emit('session_expired', {
+        role: isAuthRequiredSessionRole(),
+        reason: 'missing',
+      });
+      const authErr = new Error('Session token missing. Please verify your credentials to continue.');
+      (authErr as any).code = 'unauthorized';
+      throw authErr;
+    }
+
+    const { data, error } = await withReadTimeout(
+      supabase.rpc('tie_event_close_shared', {
+        p_token: token,
+        p_event_id: eventId,
+        p_actor_label: actorLabel,
+      }),
+      'Write RPC (tie_event_close_shared)',
+      20_000
+    );
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      if (error.code === 'PGRST202' || error.code === '42883' || msg.includes('function public.tie_event_close_shared')) {
+        const rpcErr = new Error('Database security RPCs are not deployed.');
+        (rpcErr as any).code = 'rpc_unavailable';
+        throw rpcErr;
+      }
+      if (error.code === '401' || msg.includes('unauthorized')) {
+        eventBus.emit('session_expired', {
+          role: isAuthRequiredSessionRole(),
+          reason: 'expired',
+        });
+        (error as any).code = 'unauthorized';
+      }
+      throw error;
+    }
+
+    const res = data as any;
+    if (!res || !res.ok) {
+      const errCode = res?.error || 'RPC_ERROR';
+      const msg = res?.message || res?.error || 'Database operation rejected.';
+      if (errCode === 'unauthorized') {
+        eventBus.emit('session_expired', {
+          role: isAuthRequiredSessionRole(),
+          reason: 'expired',
+        });
+      }
+      const err = new Error(msg);
+      (err as any).code = errCode;
+      if (Array.isArray(res?.blockers)) {
+        (err as any).blockers = res.blockers.map((b: unknown) => String(b)).filter(Boolean);
+      }
+      if (typeof res?.shared_group_count === 'number') {
+        (err as any).shared_group_count = res.shared_group_count;
+      }
+      if (Array.isArray(res?.shared_rounds)) {
+        (err as any).shared_rounds = res.shared_rounds;
+      }
+      throw err;
+    }
+
+    const currentEvents = loadCache<SupabaseEvent>(STORAGE_KEYS.EVENTS, []);
+    const existing = currentEvents.find((e) => e.id === eventId) || null;
+    const synced = res.event
+      ? normalizeEvent({ ...res.event, is_archived: existing?.is_archived })
+      : null;
+
+    if (synced) {
+      const hasExisting = currentEvents.some((e) => e.id === synced.id);
+      saveCache(
+        STORAGE_KEYS.EVENTS,
+        hasExisting
+          ? currentEvents.map((e) => (e.id === synced.id ? synced : e))
+          : [synced, ...currentEvents],
+        false
+      );
+      if (synced.org_id) {
+        invalidateCache(`${STORAGE_KEYS.EVENTS}_${synced.org_id.toUpperCase()}`);
+      }
+      notifyCloudSync('Event');
+    }
+
+    return {
+      event: synced,
+      event_closed: Boolean(res.event_closed),
+      shared_group_count: Number(res.shared_group_count) || 0,
+      shared_rounds: Array.isArray(res.shared_rounds) ? res.shared_rounds : [],
+    };
   },
 
   async updateEventParticipantSerial(

@@ -8,6 +8,7 @@ import { calculateRankings, type RankedParticipantItem } from './tieBreakerEngin
 import { md5Hex } from './tieMd5';
 import type {
   ProjectorTieRound,
+  SharedFirstMode,
   SupabaseParticipant,
   SupabaseScore,
   TieRound,
@@ -412,6 +413,59 @@ export function computeRecompetePreview(group: DetectedTiedGroup): TieMethodPrev
     lowJudgeWarning: false,
     isRangeAfterRank: true,
   };
+}
+
+export interface SharedFirstRankRow {
+  participant_id: string;
+  before_rank: number;
+  after_rank: number;
+  base_avg: number;
+  is_tied_first: boolean;
+}
+
+/**
+ * Pure preview rank table for Shared 1st place:
+ * - 'continuous' ("2nd"): tied 1st = 1, 1; next = 2; then 3
+ * - 'standard' ("3rd"): tied 1st = 1, 1; next = 3; then 4
+ */
+export function computeSharedFirstRankTable(
+  baselineRankings: ReadonlyArray<RankedParticipantItem>,
+  tiedFirstParticipantIds: ReadonlyArray<string>,
+  mode: SharedFirstMode,
+  fallbackTiedAvg: number = 0
+): SharedFirstRankRow[] {
+  const tiedSet = new Set(tiedFirstParticipantIds);
+  const scored = (baselineRankings || []).filter((row) => row.rank > 0 && row.judgeCount > 0);
+
+  if (scored.length === 0) {
+    return [...tiedFirstParticipantIds]
+      .sort(lexCompare)
+      .map((pid) => ({
+        participant_id: pid,
+        before_rank: 1,
+        after_rank: 1,
+        base_avg: fallbackTiedAvg,
+        is_tied_first: true,
+      }));
+  }
+
+  const tiedCount = Math.max(
+    scored.filter((row) => tiedSet.has(row.id) || row.rank === 1).length,
+    tiedSet.size
+  );
+  const continuousShift = mode === 'continuous' ? Math.max(0, tiedCount - 1) : 0;
+
+  return scored.map((row) => {
+    const isTiedFirst = tiedSet.has(row.id) || row.rank === 1;
+    const afterRank = isTiedFirst ? 1 : Math.max(2, row.rank - continuousShift);
+    return {
+      participant_id: row.id,
+      before_rank: row.rank,
+      after_rank: afterRank,
+      base_avg: row.avgScore,
+      is_tied_first: isTiedFirst,
+    };
+  });
 }
 
 export type ActiveTieRoundRule = TieRoundRule;

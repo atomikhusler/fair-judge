@@ -21,6 +21,7 @@ import {
   computeCountbackPreview,
   computeOlympicPreview,
   computeRecompetePreview,
+  computeSharedFirstRankTable,
   computeSharedPreview,
   detectTiedGroups,
   getTieMethodRecommendations,
@@ -31,6 +32,7 @@ import {
 import type {
   OrgTieRule,
   Organization,
+  SharedFirstMode,
   SupabaseEvent,
   SupabaseParticipant,
   SupabaseScore,
@@ -88,6 +90,8 @@ interface TieRoundMutationResponse {
 
 interface TieRpcError extends Error {
   code?: string;
+  blockers?: string[];
+  round?: TieRound;
 }
 
 const TIE_ERROR_MESSAGES: Record<string, string> = {
@@ -158,7 +162,12 @@ async function callTieRpc<T extends { ok?: boolean }>(
     throw err;
   }
 
-  const res = data as (T & { error?: string; message?: string }) | null;
+  const res = data as (T & {
+    error?: string;
+    message?: string;
+    blockers?: unknown[];
+    round?: TieRound;
+  }) | null;
   if (!res || !res.ok) {
     const errCode = String(res?.error || 'invalid_state');
     if (errCode === 'unauthorized') {
@@ -166,6 +175,12 @@ async function callTieRpc<T extends { ok?: boolean }>(
     }
     const err: TieRpcError = new Error(formatTieRpcError(errCode, res?.message));
     err.code = errCode;
+    if (Array.isArray(res?.blockers)) {
+      err.blockers = res.blockers.map((b) => String(b)).filter(Boolean);
+    }
+    if (res?.round) {
+      err.round = res.round;
+    }
     throw err;
   }
 
@@ -307,6 +322,7 @@ export function TieManagerScreen({
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [endBlockers, setEndBlockers] = useState<string[]>([]);
   const [publishSummary, setPublishSummary] = useState<{
     message: string;
     remainingGroups: RemainingTieGroupItem[];
@@ -317,6 +333,7 @@ export function TieManagerScreen({
     group: OrganiserLiveTieGroup;
     rule: TieMethodOption;
     preview: TieMethodPreview;
+    sharedFirstMode: SharedFirstMode | null;
   } | null>(null);
   const [reopenTarget, setReopenTarget] = useState<TieRound | null>(null);
   const [reopenReason, setReopenReason] = useState('');
@@ -350,16 +367,25 @@ export function TieManagerScreen({
     [participantById, getParticipantDisplayName, event]
   );
 
-  // Local pure score breakdown keyed by group_key to populate Countback/Olympic preview details
-  const localDetectedByKey = useMemo(() => {
-    const map = new Map<string, DetectedTiedGroup>();
-    if (!event) return map;
-    const { groups } = detectTiedGroups(eventParticipants, eventScores, assignedJudgesCount);
-    for (const g of groups) {
-      map.set(g.groupKey, g);
+  // Local pure score breakdown & baseline rankings to populate preview tables
+  const localDetection = useMemo(() => {
+    if (!event) {
+      return { baselineRankings: [], byKey: new Map<string, DetectedTiedGroup>() };
     }
-    return map;
+    const { baselineRankings, groups } = detectTiedGroups(
+      eventParticipants,
+      eventScores,
+      assignedJudgesCount
+    );
+    const byKey = new Map<string, DetectedTiedGroup>();
+    for (const g of groups) {
+      byKey.set(g.groupKey, g);
+    }
+    return { baselineRankings, byKey };
   }, [event, eventParticipants, eventScores, assignedJudgesCount]);
+
+  const localDetectedByKey = localDetection.byKey;
+  const localBaselineRankings = localDetection.baselineRankings;
 
   const loadTieData = useCallback(
     async (silent: boolean = false) => {
@@ -407,6 +433,7 @@ export function TieManagerScreen({
       setStaleRefs([]);
       setAuditEntries([]);
       setErrorBanner(null);
+      setEndBlockers([]);
       setPublishSummary(null);
       setPreviewConfirm(null);
       setReopenTarget(null);
@@ -567,15 +594,18 @@ export function TieManagerScreen({
       };
     }
 
-    setPreviewConfirm({ group, rule, preview });
+    setPreviewConfirm({ group, rule, preview, sharedFirstMode: null });
   };
 
   const handleConfirmMethod = async () => {
     if (!event || !previewConfirm) return;
-    const { group, rule } = previewConfirm;
+    const { group, rule, sharedFirstMode } = previewConfirm;
+    const isSharedFirst = rule === 'shared' && group.tied_rank === 1;
+    if (isSharedFirst && !sharedFirstMode) return;
     const key = rule === 'recompete' ? `open:${group.group_key}` : `apply:${group.group_key}`;
     setBusyActionKey(key);
     setErrorBanner(null);
+    setEndBlockers([]);
     try {
       if (rule === 'recompete') {
         await callTieRpc<TieRoundMutationResponse>('tie_round_open', {
@@ -592,6 +622,7 @@ export function TieManagerScreen({
           p_rule: rule,
           p_actor_label: actorLabel,
           p_close_event: false,
+          p_shared_first_mode: isSharedFirst ? sharedFirstMode : null,
         });
         setPreviewConfirm(null);
         const remaining = Array.isArray(res.remaining_groups) ? res.remaining_groups : [];
@@ -604,6 +635,14 @@ export function TieManagerScreen({
       await loadTieData(true);
       onTieDataChanged?.();
     } catch (err: any) {
+      if (err?.code === 'end_event_blocked') {
+        setPreviewConfirm(null);
+        setErrorBanner(null);
+        setEndBlockers(Array.isArray(err?.blockers) ? err.blockers : []);
+        await loadTieData(true);
+        onTieDataChanged?.();
+        return;
+      }
       const msg = formatTieRpcError(err?.code, err?.message);
       setErrorBanner(msg);
       showToast(msg, 'error');
@@ -639,6 +678,7 @@ export function TieManagerScreen({
     const key = `publish:${round.id}`;
     setBusyActionKey(key);
     setErrorBanner(null);
+    setEndBlockers([]);
     try {
       const res = await callTieRpc<TiePublishLikeResponse>('tie_round_publish', {
         p_round_id: round.id,
@@ -659,6 +699,13 @@ export function TieManagerScreen({
       await loadTieData(true);
       onTieDataChanged?.();
     } catch (err: any) {
+      if (err?.code === 'end_event_blocked') {
+        setErrorBanner(null);
+        setEndBlockers(Array.isArray(err?.blockers) ? err.blockers : []);
+        await loadTieData(true);
+        onTieDataChanged?.();
+        return;
+      }
       const msg = formatTieRpcError(err?.code, err?.message);
       setErrorBanner(msg);
       showToast(msg, 'error');
@@ -788,6 +835,34 @@ export function TieManagerScreen({
           <button
             type="button"
             onClick={() => setErrorBanner(null)}
+            aria-label="Dismiss error"
+            className="min-h-[44px] min-w-[44px] -my-2 -mr-2 flex items-center justify-center rounded-xl text-rose-600 dark:text-rose-300 hover:bg-rose-500/15 cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Server-returned End Event Blockers */}
+      {endBlockers.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-2xl bg-rose-500/10 border border-rose-500/30 p-4 flex items-start justify-between gap-3"
+        >
+          <ul className="space-y-1.5 min-w-0">
+            {endBlockers.map((blocker, idx) => (
+              <li
+                key={`${idx}-${blocker}`}
+                className="flex items-start gap-2.5 text-xs lg:text-sm font-semibold text-rose-800 dark:text-rose-200 leading-snug"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <span>{blocker}</span>
+              </li>
+            ))}
+          </ul>
+          <button
+            type="button"
+            onClick={() => setEndBlockers([])}
             aria-label="Dismiss error"
             className="min-h-[44px] min-w-[44px] -my-2 -mr-2 flex items-center justify-center rounded-xl text-rose-600 dark:text-rose-300 hover:bg-rose-500/15 cursor-pointer shrink-0"
           >
@@ -1193,107 +1268,199 @@ export function TieManagerScreen({
       {/* ======================================================== */}
       {previewConfirm &&
         typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="fixed inset-0 z-[155] bg-black/75 flex items-center justify-center p-4"
-            onClick={() => setPreviewConfirm(null)}
-          >
+        (() => {
+          const isSharedFirst =
+            previewConfirm.rule === 'shared' && previewConfirm.group.tied_rank === 1;
+          const sharedFirstRows =
+            isSharedFirst && previewConfirm.sharedFirstMode
+              ? computeSharedFirstRankTable(
+                  localBaselineRankings,
+                  previewConfirm.group.tied_participant_ids,
+                  previewConfirm.sharedFirstMode,
+                  Number(previewConfirm.group.tied_avg) || 0
+                )
+              : null;
+
+          return createPortal(
             <div
-              role="dialog"
-              aria-modal="true"
-              aria-label={`Confirm ${formatRuleLabel(previewConfirm.rule)}`}
-              onClick={(e) => e.stopPropagation()}
-              className="bg-white dark:bg-zinc-950 border border-stone-200 dark:border-zinc-800 rounded-2xl max-w-md w-full max-h-[90vh] flex flex-col p-5 shadow-2xl"
+              className="fixed inset-0 z-[155] bg-black/75 flex items-center justify-center p-4"
+              onClick={() => setPreviewConfirm(null)}
             >
-              <div className="space-y-1 shrink-0">
-                <h3 className="text-base font-bold text-stone-900 dark:text-white">
-                  Preview {formatRuleLabel(previewConfirm.rule)}
-                </h3>
-                <p className="text-xs text-stone-500 dark:text-zinc-400 tabular-nums">
-                  Tied at {formatRankOrdinal(previewConfirm.group.tied_rank)} place ·{' '}
-                  {Number(previewConfirm.group.tied_avg).toFixed(2)} pts
-                </p>
-              </div>
-
-              <div className="mt-4 space-y-3 overflow-y-auto flex-1 min-h-0">
-                {/* What the method does (existing pre-Step-4 descriptions only) */}
-                {getMethodDescription(previewConfirm.rule) && (
-                  <p className="text-xs text-stone-600 dark:text-zinc-300 leading-relaxed">
-                    {getMethodDescription(previewConfirm.rule)}
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={
+                  isSharedFirst
+                    ? 'Shared 1st place'
+                    : `Confirm ${formatRuleLabel(previewConfirm.rule)}`
+                }
+                onClick={(e) => e.stopPropagation()}
+                className="bg-white dark:bg-zinc-950 border border-stone-200 dark:border-zinc-800 rounded-2xl max-w-md w-full max-h-[90vh] flex flex-col p-5 shadow-2xl"
+              >
+                <div className="space-y-1 shrink-0">
+                  <h3 className="text-base font-bold text-stone-900 dark:text-white">
+                    {isSharedFirst
+                      ? 'Shared 1st place'
+                      : `Preview ${formatRuleLabel(previewConfirm.rule)}`}
+                  </h3>
+                  <p className="text-xs text-stone-500 dark:text-zinc-400 tabular-nums">
+                    Tied at {formatRankOrdinal(previewConfirm.group.tied_rank)} place ·{' '}
+                    {Number(previewConfirm.group.tied_avg).toFixed(2)} pts
                   </p>
-                )}
+                </div>
 
-                {/* Olympic Under-5-Judges Non-Blocking Warning */}
-                {previewConfirm.rule === 'olympic' && previewConfirm.preview.lowJudgeWarning && (
-                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                    <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
-                      Fewer than 5 judges scored this group. Olympic trimming drops the highest and lowest scores, so results with under 5 judges may be less representative. You may still continue.
+                <div className="mt-4 space-y-3 overflow-y-auto flex-1 min-h-0">
+                  {/* What the method does (existing pre-Step-4 descriptions only) */}
+                  {getMethodDescription(previewConfirm.rule) && (
+                    <p className="text-xs text-stone-600 dark:text-zinc-300 leading-relaxed">
+                      {getMethodDescription(previewConfirm.rule)}
                     </p>
-                  </div>
-                )}
+                  )}
 
-                {/* Still-Tied Non-Blocking Notice (Countback / Olympic only) */}
-                {(previewConfirm.rule === 'countback' || previewConfirm.rule === 'olympic') &&
-                  previewConfirm.preview.stillTied && (
-                    <div className="rounded-xl bg-stone-100 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 p-3 text-xs text-stone-700 dark:text-zinc-300 leading-relaxed">
-                      Some participants remain equal under {formatRuleLabel(previewConfirm.rule)} and will keep a shared place.
+                  {/* Shared 1st place: organiser must explicitly pick 2nd or 3rd (no default) */}
+                  {isSharedFirst && (
+                    <div className="space-y-2">
+                      <p className="text-xs lg:text-sm font-bold text-stone-900 dark:text-white">
+                        Who gets the next place?
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          aria-pressed={previewConfirm.sharedFirstMode === 'continuous'}
+                          onClick={() => {
+                            triggerHaptic('tick');
+                            setPreviewConfirm((prev) =>
+                              prev ? { ...prev, sharedFirstMode: 'continuous' } : prev
+                            );
+                          }}
+                          className={`min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs lg:text-sm border transition-colors cursor-pointer ${
+                            previewConfirm.sharedFirstMode === 'continuous'
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'bg-stone-100 hover:bg-stone-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border-stone-200 dark:border-zinc-800 text-stone-900 dark:text-white'
+                          }`}
+                        >
+                          2nd
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={previewConfirm.sharedFirstMode === 'standard'}
+                          onClick={() => {
+                            triggerHaptic('tick');
+                            setPreviewConfirm((prev) =>
+                              prev ? { ...prev, sharedFirstMode: 'standard' } : prev
+                            );
+                          }}
+                          className={`min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs lg:text-sm border transition-colors cursor-pointer ${
+                            previewConfirm.sharedFirstMode === 'standard'
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : 'bg-stone-100 hover:bg-stone-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border-stone-200 dark:border-zinc-800 text-stone-900 dark:text-white'
+                          }`}
+                        >
+                          3rd
+                        </button>
+                      </div>
                     </div>
                   )}
 
-                {/* Ranks Before -> After Table */}
-                <div className="rounded-xl border border-stone-200 dark:border-zinc-800 divide-y divide-stone-100 dark:divide-zinc-800">
-                  {previewConfirm.preview.placements.map((pl) => (
-                    <div key={pl.participant_id} className="p-3 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className="text-xs lg:text-sm font-bold text-stone-900 dark:text-white truncate">
-                          {resolveParticipantName(pl.participant_id)}
-                        </div>
-                        <div className="text-[11px] text-stone-500 dark:text-zinc-400 tabular-nums mt-0.5">
-                          {previewConfirm.rule === 'olympic'
-                            ? `Trimmed avg: ${Number(pl.trimmed_avg ?? pl.base_avg).toFixed(2)} pts (${pl.ballot_count ?? 0} judges)`
-                            : previewConfirm.rule === 'countback' && pl.scores_desc && pl.scores_desc.length > 0
-                            ? `Judge totals: ${pl.scores_desc.map((v) => Number(v).toFixed(2)).join(', ')}`
-                            : `Sealed avg: ${Number(pl.base_avg).toFixed(2)} pts`}
-                        </div>
-                      </div>
-                      <div className="text-right shrink-0 font-mono text-xs lg:text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                        {previewConfirm.preview.isRangeAfterRank
-                          ? `#${pl.before_rank} → #${previewConfirm.group.tied_rank}–#${
-                              previewConfirm.group.tied_rank + previewConfirm.preview.placements.length - 1
-                            }`
-                          : `#${pl.before_rank} → #${pl.after_rank}`}
-                      </div>
+                  {/* Olympic Under-5-Judges Non-Blocking Warning */}
+                  {previewConfirm.rule === 'olympic' && previewConfirm.preview.lowJudgeWarning && (
+                    <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                        Fewer than 5 judges scored this group. Olympic trimming drops the highest and lowest scores, so results with under 5 judges may be less representative. You may still continue.
+                      </p>
                     </div>
-                  ))}
+                  )}
+
+                  {/* Still-Tied Non-Blocking Notice (Countback / Olympic only) */}
+                  {(previewConfirm.rule === 'countback' || previewConfirm.rule === 'olympic') &&
+                    previewConfirm.preview.stillTied && (
+                      <div className="rounded-xl bg-stone-100 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 p-3 text-xs text-stone-700 dark:text-zinc-300 leading-relaxed">
+                        Some participants remain equal under {formatRuleLabel(previewConfirm.rule)} and will keep a shared place.
+                      </div>
+                    )}
+
+                  {/* Ranks Before -> After Table */}
+                  {isSharedFirst ? (
+                    sharedFirstRows && (
+                      <div className="rounded-xl border border-stone-200 dark:border-zinc-800 divide-y divide-stone-100 dark:divide-zinc-800">
+                        {sharedFirstRows.map((row) => (
+                          <div key={row.participant_id} className="p-3 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="text-xs lg:text-sm font-bold text-stone-900 dark:text-white truncate">
+                                {resolveParticipantName(row.participant_id)}
+                              </div>
+                              <div className="text-[11px] text-stone-500 dark:text-zinc-400 tabular-nums mt-0.5">
+                                Sealed avg: {Number(row.base_avg).toFixed(2)} pts
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0 font-mono text-xs lg:text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                              #{row.before_rank} → #{row.after_rank}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : (
+                    <div className="rounded-xl border border-stone-200 dark:border-zinc-800 divide-y divide-stone-100 dark:divide-zinc-800">
+                      {previewConfirm.preview.placements.map((pl) => (
+                        <div key={pl.participant_id} className="p-3 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-xs lg:text-sm font-bold text-stone-900 dark:text-white truncate">
+                              {resolveParticipantName(pl.participant_id)}
+                            </div>
+                            <div className="text-[11px] text-stone-500 dark:text-zinc-400 tabular-nums mt-0.5">
+                              {previewConfirm.rule === 'olympic'
+                                ? `Trimmed avg: ${Number(pl.trimmed_avg ?? pl.base_avg).toFixed(2)} pts (${pl.ballot_count ?? 0} judges)`
+                                : previewConfirm.rule === 'countback' && pl.scores_desc && pl.scores_desc.length > 0
+                                ? `Judge totals: ${pl.scores_desc.map((v) => Number(v).toFixed(2)).join(', ')}`
+                                : `Sealed avg: ${Number(pl.base_avg).toFixed(2)} pts`}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0 font-mono text-xs lg:text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                            {previewConfirm.preview.isRangeAfterRank
+                              ? `#${pl.before_rank} → #${previewConfirm.group.tied_rank}–#${
+                                  previewConfirm.group.tied_rank + previewConfirm.preview.placements.length - 1
+                                }`
+                              : `#${pl.before_rank} → #${pl.after_rank}`}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {(!isSharedFirst || Boolean(previewConfirm.sharedFirstMode)) && (
+                    <p className="text-xs font-semibold text-stone-700 dark:text-zinc-200 leading-relaxed">
+                      This cannot be changed after you confirm.
+                    </p>
+                  )}
                 </div>
 
-                <p className="text-xs font-semibold text-stone-700 dark:text-zinc-200 leading-relaxed">
-                  This cannot be changed after you confirm.
-                </p>
+                <div className="mt-4 pt-3 border-t border-stone-100 dark:border-zinc-800 grid grid-cols-2 gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewConfirm(null)}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs lg:text-sm bg-stone-100 hover:bg-stone-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-stone-800 dark:text-zinc-100 transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      busyActionKey !== null ||
+                      (isSharedFirst && !previewConfirm.sharedFirstMode)
+                    }
+                    onClick={() => void handleConfirmMethod()}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs lg:text-sm bg-emerald-600 hover:bg-emerald-500 text-white transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {busyActionKey ? 'Applying...' : 'Confirm'}
+                  </button>
+                </div>
               </div>
-
-              <div className="mt-4 pt-3 border-t border-stone-100 dark:border-zinc-800 grid grid-cols-2 gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setPreviewConfirm(null)}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs lg:text-sm bg-stone-100 hover:bg-stone-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-stone-800 dark:text-zinc-100 transition-colors cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={busyActionKey !== null}
-                  onClick={() => void handleConfirmMethod()}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs lg:text-sm bg-emerald-600 hover:bg-emerald-500 text-white transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {busyActionKey ? 'Applying...' : 'Confirm'}
-                </button>
-              </div>
-            </div>
-          </div>,
-          document.body
-        )}
+            </div>,
+            document.body
+          );
+        })()}
 
       {/* ======================================================== */}
       {/* REOPEN ROUND REASON MODAL (3..300 chars required)        */}
