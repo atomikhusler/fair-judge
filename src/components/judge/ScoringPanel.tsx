@@ -37,6 +37,8 @@ import {
   getDraftSync,
   removeDraft,
   hydrateDraftMirror,
+  getJudgeNotReadyIds,
+  setJudgeNotReadyIds,
 } from '../../lib/offlineQueue';
 import {
   SupabaseJudge,
@@ -195,16 +197,9 @@ export function ScoringPanel({
   const [requestingAbsentId, setRequestingAbsentId] = useState<string | null>(null);
   const [confirmAbsentParticipant, setConfirmAbsentParticipant] = useState<SupabaseParticipant | null>(null);
   const seenRejectionKeysRef = useRef<Set<string>>(new Set());
-  const notReadyStorageKey = `fj_not_ready:${activeEvent.id}:${judge.id}`;
-  const [notReadyIds, setNotReadyIds] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(`fj_not_ready:${event.id}:${judge.id}`);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
-    } catch {
-      return [];
-    }
-  });
+  const [notReadyIds, setNotReadyIds] = useState<string[]>(() =>
+    getJudgeNotReadyIds(event.id, judge.id)
+  );
   const [pendingParticipantIds, setPendingParticipantIds] = useState<Set<string>>(() => new Set());
   const [unsavedBallotsByKey, setUnsavedBallotsByKey] = useState<Record<string, UnsavedBallotState>>({});
   const unsavedBallotsRef = useRef<Record<string, UnsavedBallotState>>({});
@@ -213,14 +208,8 @@ export function ScoringPanel({
   }, [unsavedBallotsByKey]);
 
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(notReadyStorageKey);
-      const parsed = raw ? JSON.parse(raw) : [];
-      setNotReadyIds(Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : []);
-    } catch {
-      setNotReadyIds([]);
-    }
-  }, [notReadyStorageKey]);
+    setNotReadyIds(getJudgeNotReadyIds(activeEvent.id, judge.id));
+  }, [activeEvent.id, judge.id]);
 
   const seenRejectionStorageKey = `fj_rejected_absent_seen:${activeEvent.id}:${judge.id}`;
   useEffect(() => {
@@ -1122,6 +1111,18 @@ export function ScoringPanel({
 
   const notReadySet = useMemo(() => new Set(notReadyIds), [notReadyIds]);
 
+  const clearNotReadyForParticipant = useCallback(
+    (participantId: string) => {
+      setNotReadyIds((prev) => {
+        if (!prev.includes(participantId)) return prev;
+        const next = prev.filter((id) => id !== participantId);
+        setJudgeNotReadyIds(activeEventRef.current.id, judge.id, next);
+        return next;
+      });
+    },
+    [judge.id]
+  );
+
   const handleToggleNotReady = useCallback(
     (participantId: string) => {
       triggerHaptic('tap');
@@ -1130,13 +1131,11 @@ export function ScoringPanel({
         const next = prev.includes(participantId)
           ? prev.filter((id) => id !== participantId)
           : [...prev, participantId];
-        try {
-          localStorage.setItem(notReadyStorageKey, JSON.stringify(next));
-        } catch {}
+        setJudgeNotReadyIds(activeEventRef.current.id, judge.id, next);
         return next;
       });
     },
-    [notReadyStorageKey]
+    [judge.id]
   );
 
   const upcomingRaw = participants.filter((p) => {
@@ -1156,12 +1155,14 @@ export function ScoringPanel({
     const q = listSearch.toLowerCase().trim();
     if (!q) return list;
     return list.filter((p) => {
+      const eventSerial = (activeEvent.participant_sl_numbers?.[p.id] || '').toLowerCase();
       if (isBlindJudging) {
-        return p.sl_no.toLowerCase().includes(q);
+        return p.sl_no.toLowerCase().includes(q) || eventSerial.includes(q);
       }
       return (
         p.name.toLowerCase().includes(q) ||
         p.sl_no.toLowerCase().includes(q) ||
+        eventSerial.includes(q) ||
         p.school.toLowerCase().includes(q)
       );
     });
@@ -1190,6 +1191,7 @@ export function ScoringPanel({
         ...prev.filter((a) => a.id !== row.id && a.participant_id !== participant.id),
       ]);
       clearScoreDraft(participant.id);
+      clearNotReadyForParticipant(participant.id);
       triggerHaptic('submit');
       playSound('tap');
       if (viewModeRef.current === 'scoring' && currentParticipantRef.current?.id === participant.id) {
@@ -1404,6 +1406,7 @@ export function ScoringPanel({
       }
 
       clearScoreDraft(participantId);
+      clearNotReadyForParticipant(participantId);
       isDirtyRef.current = false;
 
       if (activeCompositeKeyRef.current === targetKey) {
@@ -1453,6 +1456,7 @@ export function ScoringPanel({
             return next;
           });
           clearScoreDraft(participantId);
+          clearNotReadyForParticipant(participantId);
           isDirtyRef.current = false;
 
           if (activeCompositeKeyRef.current === targetKey) {
@@ -1734,9 +1738,17 @@ export function ScoringPanel({
                                   </p>
                                 )}
                                 {isNotReady && (
-                                  <span className="inline-flex items-center mt-1 px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/25 font-mono text-[11px] font-bold uppercase tracking-wider">
+                                  <button
+                                    type="button"
+                                    aria-pressed={true}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleToggleNotReady(p.id);
+                                    }}
+                                    className="inline-flex items-center mt-1 px-2 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-500/25 font-mono text-[11px] font-bold uppercase tracking-wider cursor-pointer active:scale-95 transition-transform duration-75 ease-out motion-reduce:transition-none"
+                                  >
                                     Not Ready
-                                  </span>
+                                  </button>
                                 )}
                               </div>
                             </div>
@@ -1745,6 +1757,7 @@ export function ScoringPanel({
                               {!unsaved && (
                                 <button
                                   type="button"
+                                  aria-pressed={isNotReady}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     handleToggleNotReady(p.id);

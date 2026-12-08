@@ -28,6 +28,10 @@ import {
 } from './db/indexedDB';
 import { eventBus, areRecordsEqual } from './eventBus';
 import { calculateRankings as engineCalculateRankings, calculateRankingsAsync as engineCalculateRankingsAsync } from './tieBreakerEngine';
+import {
+  computeFinalEventRankings as engineComputeFinalEventRankings,
+  type RankingTieRoundInput,
+} from './tieDecisionEngine';
 import { blackBox } from './blackBox';
 import { parseOrgEnforcementError } from './orgEnforcement';
 import { DB_TABLES, DbTableName, normalizeDbTableName, matchesDbTable } from './dbTables';
@@ -3154,5 +3158,39 @@ export const dbService = {
       tieBreakerEnabled,
       resolvedAbsent
     );
+  },
+
+  computeFinalEventRankings(
+    participants: SupabaseParticipant[],
+    scores: SupabaseScore[],
+    options?: {
+      assignedJudgesCount?: number;
+      absentParticipantIds?: ReadonlySet<string> | ReadonlyArray<string>;
+      activeJudgeIds?: ReadonlySet<string> | ReadonlyArray<string>;
+      tieRounds?: ReadonlyArray<RankingTieRoundInput>;
+      eventId?: string;
+    }
+  ) {
+    let resolvedAbsent = options?.absentParticipantIds;
+    if (!resolvedAbsent && (options?.eventId || scores.length > 0)) {
+      const eventIds = options?.eventId
+        ? new Set([options.eventId])
+        : new Set(scores.map((s) => s.event_id).filter(Boolean));
+      const confirmed = loadCache<ParticipantAbsence>(STORAGE_KEYS.ABSENCES, [])
+        .filter((a) => eventIds.has(a.event_id) && a.status === 'confirmed')
+        .map((a) => a.participant_id);
+      if (confirmed.length > 0) {
+        resolvedAbsent = confirmed;
+      }
+    }
+    return engineComputeFinalEventRankings({
+      participants,
+      scores,
+      assignedJudgesCount: options?.assignedJudgesCount ?? 0,
+      absentParticipantIds: resolvedAbsent,
+      activeJudgeIds: options?.activeJudgeIds,
+      tieRounds: options?.tieRounds,
+      eventId: options?.eventId,
+    });
   },
 };

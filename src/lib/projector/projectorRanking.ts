@@ -1,12 +1,8 @@
 import { type RankedParticipantItem } from '../tieBreakerEngine';
 import {
-  buildTieGroupKey,
-  computeCountbackPreview,
-  computeGroupScoreFingerprint,
-  computeOlympicPreview,
+  computeFinalEventRankings,
   detectTiedGroups,
   isRoundStale,
-  type DetectedTiedGroup,
 } from '../tieDecisionEngine';
 import type {
   Organization,
@@ -15,7 +11,6 @@ import type {
   SupabaseJudge,
   SupabaseParticipant,
   SupabaseScore,
-  TieRoundPlacement,
 } from '../supabaseTypes';
 import type { ProjectorSnapshot } from '../projectorService';
 import { isEventProvisional } from '../../components/public/PublicLeaderboard';
@@ -178,36 +173,13 @@ export function getProjectorTieStatus(state: ProjectorEventState): ProjectorTieS
   };
 }
 
-function applyPlacementsToBucket(
-  bucket: RankedParticipantItem[],
-  baseRank: number,
-  placements: ReadonlyArray<TieRoundPlacement>
-): RankedParticipantItem[] {
-  const rankMap = new Map<string, number>();
-  for (const p of placements) {
-    if (p && p.participant_id && Number.isFinite(p.after_rank) && p.after_rank >= baseRank) {
-      rankMap.set(p.participant_id, Math.floor(p.after_rank));
-    }
-  }
-  return [...bucket]
-    .map((item) => ({
-      ...item,
-      rank: rankMap.get(item.id) ?? baseRank,
-    }))
-    .sort((a, b) => {
-      if (a.rank !== b.rank) return a.rank - b.rank;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
-}
-
 /**
- * Computes client-side rankings for the Projector App using the 17.7.0 tie engine.
- * - Active participants only
- * - Deduplicated latest score per (participant_id, judge_id)
- * - Absent participants (rank === 0) excluded from ranked standings
- * - Applies non-stale published tieRounds (countback, olympic, recompete, shared)
- * - Keeps shared places while an open re-compete round is in progress
- * - Ignores cancelled_stale rounds
+ * Computes client-side rankings for the Projector App using the unified 5-step ranking pipeline:
+ * 1. Deduplicated latest valid score per (participant_id, judge_id); rounded to 2 decimals
+ * 2. Standard competition base ranks (1, 2, 2, 4); unscored/absent excluded
+ * 3. Non-stale published tieRounds (countback, olympic, recompete, shared) applied; open recompete holds shared rank
+ * 4. Shared 1st with shared_first_mode = 'continuous' shifts ranks below 1st by (tied 1st count - 1)
+ * 5. Lower ties retain standard competition rules relative to the shifted rank
  */
 export function computeProjectorRankings(
   state: ProjectorEventState
@@ -218,96 +190,14 @@ export function computeProjectorRankings(
   const eventScores = deduplicateEventScores(state.scores, state.event.id);
   const judgeCount = activeJudges.length || state.event.assigned_judges?.length || 0;
 
-  const { baselineRankings, groups } = detectTiedGroups(
-    activeParticipants,
-    eventScores,
-    judgeCount
-  );
-
-  const scored = baselineRankings.filter((r) => r.rank > 0 && r.judgeCount > 0);
-  const groupByKey = new Map<string, DetectedTiedGroup>(groups.map((g) => [g.groupKey, g]));
-  const scopedRounds = getScopedEventRounds(state);
-
-  const openByKey = new Map<string, ProjectorTieRound>();
-  const publishedByKey = new Map<string, ProjectorTieRound>();
-  for (const r of scopedRounds) {
-    if (isRoundStale(r, groups)) continue;
-    if (r.status === 'open' && r.rule === 'recompete') {
-      openByKey.set(r.group_key, r);
-    } else if (r.status === 'published') {
-      publishedByKey.set(r.group_key, r);
-    }
-  }
-
-  const useLegacyOlympicFallback =
-    state.org?.tie_management_enabled !== true &&
-    state.org?.tie_breaker_enabled === true &&
-    state.org?.tie_breaker_method === 'olympic';
-
-  const finalScored: RankedParticipantItem[] = [];
-  let i = 0;
-  while (i < scored.length) {
-    let j = i + 1;
-    while (j < scored.length && scored[j].rank === scored[i].rank) j += 1;
-    const bucket = scored.slice(i, j);
-    const baseRank = i + 1;
-
-    if (bucket.length < 2) {
-      finalScored.push({ ...bucket[0], rank: baseRank });
-      i = j;
-      continue;
-    }
-
-    const groupKey = buildTieGroupKey(bucket.map((b) => b.id));
-    const detected = groupByKey.get(groupKey);
-    const liveFp = detected?.scoreFingerprint ?? computeGroupScoreFingerprint(bucket);
-    const openRound = openByKey.get(groupKey);
-    const publishedRound = publishedByKey.get(groupKey);
-
-    if (openRound) {
-      // Open re-compete in progress: hold shared rank until published
-      finalScored.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
-    } else if (publishedRound && publishedRound.score_fingerprint === liveFp) {
-      if (publishedRound.rule === 'shared') {
-        finalScored.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
-      } else {
-        const serverPlacements = Array.isArray(publishedRound.result_payload?.placements)
-          ? publishedRound.result_payload.placements
-          : [];
-        if (serverPlacements.length > 0) {
-          finalScored.push(...applyPlacementsToBucket(bucket, baseRank, serverPlacements));
-        } else if (detected && publishedRound.rule === 'countback') {
-          finalScored.push(
-            ...applyPlacementsToBucket(bucket, baseRank, computeCountbackPreview(detected).placements)
-          );
-        } else if (detected && publishedRound.rule === 'olympic') {
-          finalScored.push(
-            ...applyPlacementsToBucket(
-              bucket,
-              baseRank,
-              computeOlympicPreview(detected, judgeCount).placements
-            )
-          );
-        } else {
-          finalScored.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
-        }
-      }
-    } else if (useLegacyOlympicFallback && detected) {
-      finalScored.push(
-        ...applyPlacementsToBucket(
-          bucket,
-          baseRank,
-          computeOlympicPreview(detected, judgeCount).placements
-        )
-      );
-    } else {
-      finalScored.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
-    }
-
-    i = j;
-  }
-
-  return finalScored;
+  return computeFinalEventRankings({
+    participants: activeParticipants,
+    scores: eventScores,
+    assignedJudgesCount: judgeCount,
+    activeJudgeIds: activeJudges.map((j) => j.id),
+    tieRounds: state.tieRounds,
+    eventId: state.event.id,
+  });
 }
 
 /**

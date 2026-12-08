@@ -469,3 +469,272 @@ export function computeSharedFirstRankTable(
 }
 
 export type ActiveTieRoundRule = TieRoundRule;
+
+export type RankingTieRoundInput = Pick<
+  TieRound | ProjectorTieRound,
+  | 'group_key'
+  | 'tied_rank'
+  | 'rule'
+  | 'status'
+  | 'is_stale'
+  | 'score_fingerprint'
+  | 'result_payload'
+> & {
+  event_id?: string | null;
+};
+
+export interface ComputeFinalEventRankingsOptions {
+  participants: SupabaseParticipant[];
+  scores: SupabaseScore[];
+  assignedJudgesCount?: number;
+  absentParticipantIds?: ReadonlySet<string> | ReadonlyArray<string>;
+  activeJudgeIds?: ReadonlySet<string> | ReadonlyArray<string>;
+  tieRounds?: ReadonlyArray<RankingTieRoundInput>;
+  eventId?: string;
+}
+
+function applyPlacementsToTiedBucket(
+  bucket: RankedParticipantItem[],
+  baseRank: number,
+  placements: ReadonlyArray<TieRoundPlacement>
+): RankedParticipantItem[] {
+  const rankMap = new Map<string, number>();
+  for (const p of placements) {
+    if (p && p.participant_id && Number.isFinite(p.after_rank) && p.after_rank >= baseRank) {
+      rankMap.set(p.participant_id, Math.floor(p.after_rank));
+    }
+  }
+  return [...bucket]
+    .map((item) => ({
+      ...item,
+      rank: rankMap.get(item.id) ?? baseRank,
+    }))
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      return lexCompare(a.id, b.id);
+    });
+}
+
+/**
+ * Applies Steps 3–5 of the unified ranking rules on top of standard competition baseline rankings:
+ *  3. Published tie rounds (Countback, Olympic, Re-compete, Shared) apply intra-group placements
+ *     over the base rank; open Re-compete holds shared base rank; stale/closed/cancelled are ignored.
+ *  4. Shared 1st with shared_first_mode = 'continuous' only: shifts every rank below 1st by
+ *     (tied 1st count - 1). Standard mode applies no shift.
+ *  5. Lower ties after the shift preserve standard competition rules relative to the shifted rank.
+ */
+export function applyPublishedTieRoundsToRankings(
+  baselineRankings: ReadonlyArray<RankedParticipantItem>,
+  groups: ReadonlyArray<DetectedTiedGroup>,
+  tieRounds?: ReadonlyArray<RankingTieRoundInput>,
+  options?: {
+    eventId?: string;
+    configuredJudgesCount?: number;
+  }
+): RankedParticipantItem[] {
+  const scored = (baselineRankings || []).filter((r) => r.rank > 0 && r.judgeCount > 0);
+  if (scored.length === 0) return [];
+
+  const eventId = options?.eventId;
+  const judgeCount = options?.configuredJudgesCount;
+  const groupByKey = new Map<string, DetectedTiedGroup>(groups.map((g) => [g.groupKey, g]));
+
+  const scopedRounds = (tieRounds || []).filter(
+    (r) =>
+      r &&
+      (!eventId || !r.event_id || r.event_id === eventId) &&
+      r.status !== 'cancelled_stale' &&
+      r.status !== 'closed'
+  );
+
+  const openByKey = new Map<string, RankingTieRoundInput>();
+  const publishedByKey = new Map<string, RankingTieRoundInput>();
+  for (const r of scopedRounds) {
+    if (isRoundStale(r, groups)) continue;
+    if (r.status === 'open' && r.rule === 'recompete') {
+      openByKey.set(r.group_key, r);
+    } else if (r.status === 'published') {
+      publishedByKey.set(r.group_key, r);
+    }
+  }
+
+  let sharedFirstContinuousShift = 0;
+  const step3Ranked: RankedParticipantItem[] = [];
+  let i = 0;
+  while (i < scored.length) {
+    let j = i + 1;
+    while (j < scored.length && scored[j].rank === scored[i].rank) j += 1;
+    const bucket = scored.slice(i, j);
+    const baseRank = i + 1;
+
+    if (bucket.length < 2) {
+      step3Ranked.push({ ...bucket[0], rank: baseRank });
+      i = j;
+      continue;
+    }
+
+    const groupKey = buildTieGroupKey(bucket.map((b) => b.id));
+    const detected = groupByKey.get(groupKey);
+    const liveFp = detected?.scoreFingerprint ?? computeGroupScoreFingerprint(bucket);
+    const openRound = openByKey.get(groupKey);
+    const publishedRound = publishedByKey.get(groupKey);
+
+    if (openRound) {
+      step3Ranked.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
+    } else if (publishedRound && publishedRound.score_fingerprint === liveFp) {
+      if (publishedRound.rule === 'shared') {
+        step3Ranked.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
+        if (
+          baseRank === 1 &&
+          publishedRound.tied_rank === 1 &&
+          publishedRound.result_payload?.shared_first_mode === 'continuous'
+        ) {
+          sharedFirstContinuousShift = Math.max(0, bucket.length - 1);
+        }
+      } else {
+        const serverPlacements = Array.isArray(publishedRound.result_payload?.placements)
+          ? publishedRound.result_payload.placements
+          : [];
+        if (serverPlacements.length > 0) {
+          step3Ranked.push(...applyPlacementsToTiedBucket(bucket, baseRank, serverPlacements));
+        } else if (detected && publishedRound.rule === 'countback') {
+          step3Ranked.push(
+            ...applyPlacementsToTiedBucket(bucket, baseRank, computeCountbackPreview(detected).placements)
+          );
+        } else if (detected && publishedRound.rule === 'olympic') {
+          step3Ranked.push(
+            ...applyPlacementsToTiedBucket(
+              bucket,
+              baseRank,
+              computeOlympicPreview(detected, judgeCount).placements
+            )
+          );
+        } else {
+          step3Ranked.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
+        }
+      }
+    } else {
+      step3Ranked.push(...bucket.map((item) => ({ ...item, rank: baseRank })));
+    }
+
+    i = j;
+  }
+
+  if (sharedFirstContinuousShift <= 0) {
+    return step3Ranked;
+  }
+
+  return step3Ranked.map((item) =>
+    item.rank === 1
+      ? item
+      : {
+          ...item,
+          rank: Math.max(2, item.rank - sharedFirstContinuousShift),
+        }
+  );
+}
+
+/**
+ * Unified 5-step ranking pipeline shared across Organiser screens and Projector:
+ *  1. Dedupe to latest valid mark per (participant, judge); round averages to 2 decimals.
+ *  2. Standard competition base ranks (1, 2, 2, 4); unscored or confirmed Absent excluded.
+ *  3. Apply non-stale published tie rounds (Countback, Olympic, Re-compete, Shared).
+ *  4. Shift ranks below 1st by (tied 1st count - 1) ONLY when Shared 1st chose 'continuous'.
+ *  5. Lower ties after the shift retain standard competition rules relative to the shifted rank.
+ */
+export function computeFinalEventRankings(
+  options: ComputeFinalEventRankingsOptions
+): RankedParticipantItem[] {
+  const {
+    participants,
+    scores,
+    assignedJudgesCount = 0,
+    absentParticipantIds,
+    activeJudgeIds,
+    tieRounds,
+    eventId,
+  } = options;
+
+  const judgeSet = activeJudgeIds
+    ? activeJudgeIds instanceof Set
+      ? activeJudgeIds
+      : new Set<string>(activeJudgeIds)
+    : null;
+
+  const scopedScores = (scores || []).filter((s) => {
+    if (!s) return false;
+    if (eventId && s.event_id && s.event_id !== eventId) return false;
+    if (judgeSet && judgeSet.size > 0 && !judgeSet.has(s.judge_id)) return false;
+    return true;
+  });
+
+  const { baselineRankings, groups } = detectTiedGroups(
+    participants || [],
+    scopedScores,
+    assignedJudgesCount,
+    absentParticipantIds
+  );
+
+  return applyPublishedTieRoundsToRankings(baselineRankings, groups, tieRounds, {
+    eventId,
+    configuredJudgesCount: assignedJudgesCount,
+  });
+}
+
+/**
+ * Pure helper returning all tie groups on an event that do NOT have a fresh
+ * published tie_round matching their current score_fingerprint.
+ * Used by LiveTab and InsightsTab to detect unresolved ties on ended events.
+ */
+export function getUnresolvedTieGroups(
+  options: ComputeFinalEventRankingsOptions
+): DetectedTiedGroup[] {
+  const {
+    participants,
+    scores,
+    assignedJudgesCount = 0,
+    absentParticipantIds,
+    activeJudgeIds,
+    tieRounds,
+    eventId,
+  } = options;
+
+  const judgeSet = activeJudgeIds
+    ? activeJudgeIds instanceof Set
+      ? activeJudgeIds
+      : new Set<string>(activeJudgeIds)
+    : null;
+
+  const scopedScores = (scores || []).filter((s) => {
+    if (!s) return false;
+    if (eventId && s.event_id && s.event_id !== eventId) return false;
+    if (judgeSet && judgeSet.size > 0 && !judgeSet.has(s.judge_id)) return false;
+    return true;
+  });
+
+  const { groups } = detectTiedGroups(
+    participants || [],
+    scopedScores,
+    assignedJudgesCount,
+    absentParticipantIds
+  );
+
+  if (groups.length === 0) return [];
+
+  const publishedFreshRounds = (tieRounds || []).filter(
+    (r) =>
+      r &&
+      (!eventId || !r.event_id || r.event_id === eventId) &&
+      r.status === 'published' &&
+      !r.is_stale
+  );
+
+  return groups.filter((group) => {
+    const hasFreshPublished = publishedFreshRounds.some(
+      (r) =>
+        r.group_key === group.groupKey &&
+        (r.score_fingerprint || '') === (group.scoreFingerprint || '')
+    );
+    return !hasFreshPublished;
+  });
+}

@@ -86,6 +86,7 @@ const DRAFT_ID_PREFIX = 'draft:';
 const DRAFT_TTL_MS = 24 * 3600 * 1000;
 const LEGACY_ORG_DRAFT_PREFIX = ['fj', 'draft', ''].join('_');
 const LEGACY_SCORE_DRAFT_PREFIX = ['draft', 'score', ''].join('_');
+const JUDGE_NOT_READY_STORAGE_PREFIX = 'fj_not_ready:';
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 let dbPromise: Promise<IDBPDatabase<FairJudgeOfflineDB>> | null = null;
@@ -598,6 +599,37 @@ export async function removeDraft(draftKey: string): Promise<void> {
   } catch {}
 }
 
+// ==========================================
+// 0b. JUDGE-LOCAL "NOT READY" TAGS (Device-Only, Zero Server Writes)
+// ==========================================
+
+export function getJudgeNotReadyStorageKey(eventId: string, judgeId: string): string {
+  return `${JUDGE_NOT_READY_STORAGE_PREFIX}${eventId}:${judgeId}`;
+}
+
+export function getJudgeNotReadyIds(eventId: string, judgeId: string): string[] {
+  if (typeof localStorage === 'undefined' || !eventId || !judgeId) return [];
+  try {
+    const raw = localStorage.getItem(getJudgeNotReadyStorageKey(eventId, judgeId));
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function setJudgeNotReadyIds(eventId: string, judgeId: string, participantIds: string[]): void {
+  if (typeof localStorage === 'undefined' || !eventId || !judgeId) return;
+  try {
+    const key = getJudgeNotReadyStorageKey(eventId, judgeId);
+    if (participantIds.length === 0) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(participantIds));
+    }
+  } catch {}
+}
+
 export async function getPendingDrafts(): Promise<OutboxRecord[]> {
   try {
     const db = await getOfflineDB();
@@ -764,8 +796,17 @@ export async function clearOfflineWorkForOrg(
       const legacyToRemove: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k && isLegacyDraftStorageKey(k) && draftMatchesOrg(k)) {
+        if (!k) continue;
+        if (isLegacyDraftStorageKey(k) && draftMatchesOrg(k)) {
           legacyToRemove.push(k);
+        } else if (k.startsWith(JUDGE_NOT_READY_STORAGE_PREFIX)) {
+          const rest = k.slice(JUDGE_NOT_READY_STORAGE_PREFIX.length);
+          const sepIdx = rest.indexOf(':');
+          const evtId = sepIdx !== -1 ? rest.slice(0, sepIdx) : rest;
+          const jId = sepIdx !== -1 ? rest.slice(sepIdx + 1) : '';
+          if ((evtId && eventIds.has(evtId)) || (jId && judgeIds.has(jId))) {
+            legacyToRemove.push(k);
+          }
         }
       }
       for (const k of legacyToRemove) {

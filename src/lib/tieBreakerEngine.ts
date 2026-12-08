@@ -1,11 +1,13 @@
 import { SupabaseParticipant, SupabaseScore, TieBreakerMethod } from './supabaseTypes';
 import {
   computeRankings,
+  roundScore2,
   RankedParticipantItem,
   WorkerRankingPayload,
   WorkerRankingResponse,
 } from './tieBreakerEngine.worker';
 
+export { roundScore2 };
 export type { RankedParticipantItem };
 
 // Global Worker instance with fallback
@@ -296,7 +298,7 @@ export function evaluateTieChipGate(input: TieChipGateInput): TieChipGateResult 
     const vals = scoresByParticipant.get(p.id);
     if (!vals || vals.length === 0) continue;
     const sum = vals.reduce((acc, v) => acc + v, 0);
-    const avg = Number((sum / vals.length).toFixed(2));
+    const avg = roundScore2(sum / vals.length);
     scoredEntries.push({ participantId: p.id, avg });
   }
 

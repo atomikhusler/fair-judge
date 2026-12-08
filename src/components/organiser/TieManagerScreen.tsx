@@ -261,6 +261,8 @@ function formatAuditOutcome(outcome?: string | null): string {
       return 'Cancelled as stale';
     case 'shared_default':
       return 'Shared places kept';
+    case 'resolved_after_event_end':
+      return 'Resolved after event end';
     default:
       return clean && !looksLikeRawCode(clean) ? outcome!.trim() : 'Recorded';
   }
@@ -334,6 +336,7 @@ export function TieManagerScreen({
     rule: TieMethodOption;
     preview: TieMethodPreview;
     sharedFirstMode: SharedFirstMode | null;
+    reason: string;
   } | null>(null);
   const [reopenTarget, setReopenTarget] = useState<TieRound | null>(null);
   const [reopenReason, setReopenReason] = useState('');
@@ -510,10 +513,22 @@ export function TieManagerScreen({
     return map;
   }, [rounds, staleReasonByRoundId]);
 
-  const isEventLockedEnded =
-    event?.is_archived === true ||
-    event?.status === 'ended' ||
-    event?.status === 'archived';
+  const isEventArchived =
+    event?.is_archived === true || event?.status === 'archived';
+  const isEventEnded = !isEventArchived && event?.status === 'ended';
+  const isEventLockedEnded = isEventArchived || isEventEnded;
+
+  const hasEndedUnresolvedTies = useMemo(() => {
+    if (!isEventEnded) return false;
+    return liveTieGroups.some((group) => {
+      const round = latestActiveRoundByGroup.get(group.group_key) || null;
+      const isPublishedCurrent =
+        round !== null &&
+        round.status === 'published' &&
+        (round.score_fingerprint || '') === (group.score_fingerprint || '');
+      return !isPublishedCurrent && round?.status !== 'open' && round?.status !== 'closed';
+    });
+  }, [isEventEnded, liveTieGroups, latestActiveRoundByGroup]);
 
   // --- Action Handlers ---
 
@@ -594,20 +609,40 @@ export function TieManagerScreen({
       };
     }
 
-    setPreviewConfirm({ group, rule, preview, sharedFirstMode: null });
+    setPreviewConfirm({ group, rule, preview, sharedFirstMode: null, reason: '' });
   };
 
   const handleConfirmMethod = async () => {
     if (!event || !previewConfirm) return;
-    const { group, rule, sharedFirstMode } = previewConfirm;
+    const { group, rule, sharedFirstMode, reason } = previewConfirm;
     const isSharedFirst = rule === 'shared' && group.tied_rank === 1;
     if (isSharedFirst && !sharedFirstMode) return;
+    const trimmedReason = reason.trim();
+    if (isEventEnded && (rule === 'recompete' || trimmedReason.length < 3 || trimmedReason.length > 300)) {
+      return;
+    }
     const key = rule === 'recompete' ? `open:${group.group_key}` : `apply:${group.group_key}`;
     setBusyActionKey(key);
     setErrorBanner(null);
     setEndBlockers([]);
     try {
-      if (rule === 'recompete') {
+      if (isEventEnded) {
+        const res = await callTieRpc<TiePublishLikeResponse>('tie_round_resolve_ended', {
+          p_event_id: event.id,
+          p_group_key: group.group_key,
+          p_rule: rule,
+          p_reason: trimmedReason,
+          p_actor_label: actorLabel,
+          p_shared_first_mode: isSharedFirst ? sharedFirstMode : null,
+        });
+        setPreviewConfirm(null);
+        const remaining = Array.isArray(res.remaining_groups) ? res.remaining_groups : [];
+        setPublishSummary({
+          message: `${formatRuleLabel(rule)} applied for Rank #${group.tied_rank}.`,
+          remainingGroups: remaining,
+        });
+        showToast(`${formatRuleLabel(rule)} published for Rank #${group.tied_rank}.`, 'success');
+      } else if (rule === 'recompete') {
         await callTieRpc<TieRoundMutationResponse>('tie_round_open', {
           p_event_id: event.id,
           p_group_key: group.group_key,
@@ -973,12 +1008,24 @@ export function TieManagerScreen({
           <h2 className="text-sm font-bold text-stone-900 dark:text-white">
             Tied Groups
           </h2>
-          {isEventLockedEnded && (
+          {isEventLockedEnded && !hasEndedUnresolvedTies && (
             <span className="text-xs font-semibold text-stone-500 dark:text-zinc-400">
               Event ended · Read-only
             </span>
           )}
         </div>
+
+        {hasEndedUnresolvedTies && (
+          <div
+            role="alert"
+            className="rounded-2xl bg-amber-500/10 border border-amber-500/30 p-3.5 flex items-start gap-2.5"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <p className="text-xs lg:text-sm font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+              This event ended with an unresolved tie.
+            </p>
+          </div>
+        )}
 
         {isLoading && liveTieGroups.length === 0 ? (
           <div className="rounded-2xl bg-white dark:bg-zinc-950 border border-stone-200 dark:border-zinc-800 p-6 text-center text-xs lg:text-sm text-stone-500 dark:text-zinc-400">
@@ -1212,6 +1259,36 @@ export function TieManagerScreen({
                       )}
                     </div>
                   )}
+
+                  {/* Legacy Ended Event (status === 'ended', not archived): allow Countback, Olympic trim, Shared on unresolved groups only */}
+                  {isEventEnded && !isOpen && !isClosed && !isPublishedCurrent && (
+                    <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+                      {TIE_METHOD_ORDER.filter((m) => m !== 'recompete').map((method) => {
+                        const rec = recommendations[method];
+                        return (
+                          <button
+                            key={method}
+                            type="button"
+                            disabled={isBusy || hasStaleRounds}
+                            onClick={() => handleOpenMethodPreview(group, method)}
+                            className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 dark:bg-zinc-900 dark:hover:bg-zinc-800 border border-stone-200 dark:border-zinc-800 text-stone-900 dark:text-white text-xs lg:text-sm font-bold flex items-center justify-between gap-2 text-left transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <span className="truncate">{formatRuleLabel(method)}</span>
+                            <span className="flex items-center gap-1.5 shrink-0">
+                              {rec.recommended && (
+                                <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                                  Recommended
+                                </span>
+                              )}
+                              {rec.lowJudgeWarning && (
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                              )}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1429,6 +1506,43 @@ export function TieManagerScreen({
                     </div>
                   )}
 
+                  {isEventEnded && (!isSharedFirst || Boolean(previewConfirm.sharedFirstMode)) && (
+                    <div className="space-y-2.5">
+                      <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                        <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                          This event has already ended. This action will be logged as resolved after event end.
+                        </p>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="tie-ended-resolve-reason"
+                          className="text-xs font-semibold text-stone-700 dark:text-zinc-300 block"
+                        >
+                          Reason for resolving after event end
+                        </label>
+                        <textarea
+                          id="tie-ended-resolve-reason"
+                          rows={3}
+                          maxLength={300}
+                          value={previewConfirm.reason}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setPreviewConfirm((prev) =>
+                              prev ? { ...prev, reason: nextVal } : prev
+                            );
+                          }}
+                          className="w-full p-3 rounded-xl bg-stone-50 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 text-xs lg:text-sm text-stone-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                        />
+                        <div className="flex items-center justify-between text-[11px] text-stone-500 dark:text-zinc-400 tabular-nums">
+                          <span>Minimum 3 characters</span>
+                          <span>{previewConfirm.reason.trim().length}/300</span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {(!isSharedFirst || Boolean(previewConfirm.sharedFirstMode)) && (
                     <p className="text-xs font-semibold text-stone-700 dark:text-zinc-200 leading-relaxed">
                       This cannot be changed after you confirm.
@@ -1448,7 +1562,10 @@ export function TieManagerScreen({
                     type="button"
                     disabled={
                       busyActionKey !== null ||
-                      (isSharedFirst && !previewConfirm.sharedFirstMode)
+                      (isSharedFirst && !previewConfirm.sharedFirstMode) ||
+                      (isEventEnded &&
+                        (previewConfirm.reason.trim().length < 3 ||
+                          previewConfirm.reason.trim().length > 300))
                     }
                     onClick={() => void handleConfirmMethod()}
                     className="w-full min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs lg:text-sm bg-emerald-600 hover:bg-emerald-500 text-white transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"

@@ -24,8 +24,9 @@ import {
   Calendar,
   Layers,
   ChevronRight,
-  ChevronUp,
-  ChevronDown,
+  GripVertical,
+  ArrowUpDown,
+  Undo2,
   Lock,
   KeyRound,
   Scale,
@@ -469,10 +470,33 @@ export function EventsTab({
     return new Map(judges.map((j) => [j.id, j]));
   }, [judges]);
 
-  // Modal local search, view mode & dedicated picker state
+  // Modal local search & dedicated picker state
   const [participantSearch, setParticipantSearch] = useState('');
   const [judgeSearch, setJudgeSearch] = useState('');
-  const [participantViewMode, setParticipantViewMode] = useState<'lineup' | 'order'>('lineup');
+
+  // Step 12: Change order mode state & press-and-hold drag refs
+  const [isChangingOrder, setIsChangingOrder] = useState(false);
+  const [draftOrderIds, setDraftOrderIds] = useState<string[]>([]);
+  const draftOrderIdsRef = useRef<string[]>([]);
+  draftOrderIdsRef.current = draftOrderIds;
+  const initialOrderIdsRef = useRef<string[]>([]);
+  const [orderUndoStack, setOrderUndoStack] = useState<string[][]>([]);
+  const [isSavingOrder, setIsSavingOrder] = useState(false);
+  const [draggingParticipantId, setDraggingParticipantId] = useState<string | null>(null);
+  const [settlingParticipantId, setSettlingParticipantId] = useState<string | null>(null);
+  const participantListRef = useRef<HTMLDivElement | null>(null);
+  const participantRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const participantDragCleanupRef = useRef<(() => void) | null>(null);
+  const participantDragSessionRef = useRef<{
+    participantId: string;
+    originOffsetTop: number;
+    startPointerInContainerY: number;
+    currentPointerDeltaY: number;
+    currentTranslateY: number;
+  } | null>(null);
+  const participantPendingFlipTopsRef = useRef<Record<string, number> | null>(null);
+  const participantPendingDropSettleRef = useRef<{ participantId: string; fromTranslateY: number } | null>(null);
+  const participantRowAnimCleanupsRef = useRef<Map<string, () => void>>(new Map());
 
   const [isParticipantPickerOpen, setIsParticipantPickerOpen] = useState(false);
   const [participantPickerSearch, setParticipantPickerSearch] = useState('');
@@ -545,8 +569,215 @@ export function EventsTab({
     setSelectedPickerJudgeIds([]);
   }, []);
 
+  const cancelParticipantRowAnim = useCallback((id: string) => {
+    const existing = participantRowAnimCleanupsRef.current.get(id);
+    if (existing) {
+      participantRowAnimCleanupsRef.current.delete(id);
+      existing();
+    }
+  }, []);
+
+  const clearAllParticipantRowAnims = useCallback(() => {
+    participantRowAnimCleanupsRef.current.forEach((fn) => fn());
+    participantRowAnimCleanupsRef.current.clear();
+    Object.values(participantRowRefs.current).forEach((el) => {
+      if (!el) return;
+      el.style.transition = '';
+      el.style.transform = '';
+      el.style.willChange = '';
+    });
+  }, []);
+
+  const startParticipantRowTransition = useCallback(
+    (
+      id: string,
+      el: HTMLDivElement,
+      fromTransform: string,
+      toTransform: string,
+      transitionValue: string,
+      fallbackMs: number,
+      onComplete?: () => void
+    ) => {
+      cancelParticipantRowAnim(id);
+      el.style.willChange = 'transform';
+      el.style.transition = 'none';
+      el.style.transform = fromTransform;
+      void el.offsetHeight;
+      el.style.transition = transitionValue;
+      el.style.transform = toTransform;
+
+      let done = false;
+      let timerId: number | null = null;
+      const finalize = (clearStyles: boolean) => {
+        if (done) return;
+        done = true;
+        el.removeEventListener('transitionend', onTransitionEnd);
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        participantRowAnimCleanupsRef.current.delete(id);
+        if (clearStyles) {
+          el.style.transition = '';
+          el.style.transform = '';
+          el.style.willChange = '';
+          onComplete?.();
+        }
+      };
+      const onTransitionEnd = (ev: TransitionEvent) => {
+        if (ev.target === el && ev.propertyName === 'transform') {
+          finalize(true);
+        }
+      };
+      el.addEventListener('transitionend', onTransitionEnd);
+      timerId = window.setTimeout(() => finalize(true), fallbackMs);
+      participantRowAnimCleanupsRef.current.set(id, () => finalize(false));
+    },
+    [cancelParticipantRowAnim]
+  );
+
+  const captureParticipantRowTops = useCallback((): Record<string, number> => {
+    const tops: Record<string, number> = {};
+    draftOrderIdsRef.current.forEach((id) => {
+      const el = participantRowRefs.current[id];
+      if (el) {
+        tops[id] = el.getBoundingClientRect().top;
+      }
+    });
+    return tops;
+  }, []);
+
+  const resetChangeOrderState = useCallback(() => {
+    participantDragCleanupRef.current?.();
+    participantDragSessionRef.current = null;
+    participantPendingFlipTopsRef.current = null;
+    participantPendingDropSettleRef.current = null;
+    clearAllParticipantRowAnims();
+    setDraggingParticipantId(null);
+    setSettlingParticipantId(null);
+    setIsChangingOrder(false);
+    setDraftOrderIds([]);
+    draftOrderIdsRef.current = [];
+    initialOrderIdsRef.current = [];
+    setOrderUndoStack([]);
+    setIsSavingOrder(false);
+  }, [clearAllParticipantRowAnims]);
+
+  useEffect(() => {
+    return () => {
+      participantDragCleanupRef.current?.();
+      clearAllParticipantRowAnims();
+    };
+  }, [clearAllParticipantRowAnims]);
+
+  useEffect(() => {
+    if (!isChangingOrder) return;
+    if (!activeParticipantsModalEvent) {
+      resetChangeOrderState();
+      return;
+    }
+    const status = (activeParticipantsModalEvent.status || 'draft').toLowerCase();
+    const lockedOut =
+      Boolean(activeParticipantsModalEvent.is_locked) ||
+      status === 'active' ||
+      status === 'ended' ||
+      status === 'archived';
+    if (lockedOut) {
+      resetChangeOrderState();
+    }
+  }, [activeParticipantsModalEvent, isChangingOrder, resetChangeOrderState]);
+
+  useLayoutEffect(() => {
+    if (!isChangingOrder) return;
+    const reduced = prefersReducedMotion();
+
+    const prevTops = participantPendingFlipTopsRef.current;
+    if (prevTops) {
+      participantPendingFlipTopsRef.current = null;
+      const activeDragId = participantDragSessionRef.current?.participantId ?? null;
+      if (!reduced) {
+        draftOrderIds.forEach((id) => {
+          if (id === activeDragId) return;
+          const prevTop = prevTops[id];
+          const el = participantRowRefs.current[id];
+          if (prevTop === undefined || !el) return;
+
+          cancelParticipantRowAnim(id);
+          el.style.transition = 'none';
+          el.style.transform = 'none';
+          const newTop = el.getBoundingClientRect().top;
+          const deltaY = prevTop - newTop;
+
+          if (Math.abs(deltaY) >= 0.5) {
+            startParticipantRowTransition(
+              id,
+              el,
+              `translate3d(0, ${deltaY}px, 0)`,
+              'translate3d(0, 0, 0)',
+              'transform 180ms ease-out, opacity 150ms ease-out',
+              220
+            );
+          } else {
+            el.style.transition = '';
+            el.style.transform = '';
+            el.style.willChange = '';
+          }
+        });
+      }
+    }
+
+    const session = participantDragSessionRef.current;
+    if (session) {
+      const draggedEl = participantRowRefs.current[session.participantId];
+      if (draggedEl) {
+        const compensatedY = (session.originOffsetTop - draggedEl.offsetTop) + session.currentPointerDeltaY;
+        session.currentTranslateY = compensatedY;
+        draggedEl.style.willChange = 'transform';
+        draggedEl.style.transition = 'none';
+        draggedEl.style.transform = reduced
+          ? `translate3d(0, ${compensatedY}px, 0)`
+          : `translate3d(0, ${compensatedY}px, 0) scale(1.02)`;
+      }
+    }
+
+    const dropSettle = participantPendingDropSettleRef.current;
+    if (dropSettle && draggingParticipantId === null) {
+      participantPendingDropSettleRef.current = null;
+      const { participantId, fromTranslateY } = dropSettle;
+      const el = participantRowRefs.current[participantId];
+      if (el && !reduced) {
+        startParticipantRowTransition(
+          participantId,
+          el,
+          `translate3d(0, ${fromTranslateY}px, 0) scale(1.02)`,
+          'translate3d(0, 0, 0) scale(1)',
+          'transform 150ms ease-out',
+          190,
+          () => {
+            setSettlingParticipantId((prev) => (prev === participantId ? null : prev));
+          }
+        );
+      } else {
+        if (el) {
+          el.style.transition = '';
+          el.style.transform = '';
+          el.style.willChange = '';
+        }
+        setSettlingParticipantId((prev) => (prev === participantId ? null : prev));
+      }
+    }
+  }, [
+    isChangingOrder,
+    draftOrderIds,
+    draggingParticipantId,
+    prefersReducedMotion,
+    cancelParticipantRowAnim,
+    startParticipantRowTransition,
+  ]);
+
   // Clean Modal Close Helpers
   const handleCloseParticipantsModal = useCallback(() => {
+    resetChangeOrderState();
     if (activeParticipantsEventId) {
       setIgnoredCategoryWarningEventIds((prev) => {
         if (!prev.has(activeParticipantsEventId)) return prev;
@@ -557,13 +788,12 @@ export function EventsTab({
     }
     setActiveParticipantsEventId(null);
     setParticipantSearch('');
-    setParticipantViewMode('lineup');
     setIsParticipantPickerOpen(false);
     setParticipantPickerSearch('');
     setSelectedPickerParticipantIds([]);
     setPickerMatchingOnly(false);
     setPendingEnrollWarning(null);
-  }, [activeParticipantsEventId]);
+  }, [activeParticipantsEventId, resetChangeOrderState]);
 
   const handleCloseJudgesModal = useCallback(() => {
     setActiveJudgesEventId(null);
@@ -1820,54 +2050,381 @@ export function EventsTab({
     await commitBatchEnrollParticipants(toAdd);
   };
 
-  // Reorder performance lineup with auto-renumbering and active lockout
-  const handleReorderParticipant = async (fromIdx: number, toIdx: number) => {
+  // Step 12: Change order mode (press-and-hold drag, edge auto-scroll, Undo, Done)
+  const findScrollableContainer = useCallback((el: HTMLElement | null): HTMLElement | null => {
+    let fallback: HTMLElement | null = null;
+    let node = el?.parentElement || null;
+    while (node) {
+      const style = window.getComputedStyle(node);
+      const overflowY = style.overflowY;
+      if (overflowY === 'auto' || overflowY === 'scroll') {
+        if (!fallback) fallback = node;
+        if (node.scrollHeight > node.clientHeight + 1) {
+          return node;
+        }
+      }
+      node = node.parentElement;
+    }
+    return fallback;
+  }, []);
+
+  const handleStartChangeOrder = useCallback(() => {
     if (!activeParticipantsModalEvent) return;
     const status = (activeParticipantsModalEvent.status || 'draft').toLowerCase();
+    const canEditOrder =
+      !activeParticipantsModalEvent.is_locked &&
+      (status === 'draft' || status === 'upcoming' || status === 'ready' || status === 'paused');
+    if (!canEditOrder) return;
 
-    // The Active Lockout: If the event status === 'active', completely disable drag-and-drop
-    if (status === 'active') {
-      showToast('Lineup Locked: Performance order cannot be changed while event is live.');
+    const activeIds = (activeParticipantsModalEvent.assigned_participants || []).filter((id) =>
+      activeParticipantIdSet.has(id)
+    );
+    if (activeIds.length < 2) return;
+
+    setParticipantSearch('');
+    initialOrderIdsRef.current = [...activeIds];
+    draftOrderIdsRef.current = [...activeIds];
+    setDraftOrderIds([...activeIds]);
+    setOrderUndoStack([]);
+    setIsChangingOrder(true);
+    triggerHaptic('tap');
+  }, [activeParticipantsModalEvent, activeParticipantIdSet]);
+
+  const handleUndoParticipantOrder = useCallback(() => {
+    if (!isChangingOrder || isSavingOrder || orderUndoStack.length === 0) return;
+    const prevSnapshot = orderUndoStack[orderUndoStack.length - 1];
+    participantPendingFlipTopsRef.current = captureParticipantRowTops();
+    setOrderUndoStack((prev) => prev.slice(0, -1));
+    draftOrderIdsRef.current = [...prevSnapshot];
+    setDraftOrderIds([...prevSnapshot]);
+    triggerHaptic('tap');
+  }, [isChangingOrder, isSavingOrder, orderUndoStack, captureParticipantRowTops]);
+
+  const handleFinishChangeOrder = useCallback(async () => {
+    if (!activeParticipantsModalEvent || !isChangingOrder || isSavingOrder) return;
+    const status = (activeParticipantsModalEvent.status || 'draft').toLowerCase();
+    const canSaveOrder =
+      !activeParticipantsModalEvent.is_locked &&
+      (status === 'draft' || status === 'upcoming' || status === 'ready' || status === 'paused');
+    if (!canSaveOrder) {
+      resetChangeOrderState();
       return;
     }
-    if (status === 'ended' || status === 'archived') {
-      showToast('Prohibited: Lineup cannot be modified for concluded event.');
+
+    const nextActiveIds = [...draftOrderIdsRef.current];
+    const initialIds = initialOrderIdsRef.current;
+    const hasOrderChanged =
+      nextActiveIds.length !== initialIds.length ||
+      nextActiveIds.some((id, idx) => id !== initialIds[idx]);
+
+    if (!hasOrderChanged) {
+      resetChangeOrderState();
       return;
     }
 
-    const currentAssigned = [...(activeParticipantsModalEvent.assigned_participants || [])];
-    if (fromIdx < 0 || fromIdx >= currentAssigned.length || toIdx < 0 || toIdx >= currentAssigned.length || fromIdx === toIdx) {
-      return;
-    }
-
-    const [movedId] = currentAssigned.splice(fromIdx, 1);
-    currentAssigned.splice(toIdx, 0, movedId);
-
-    // Auto-Renumbering: 1st row = #01, 2nd row = #02
-    const updatedSerialMap: Record<string, string> = { ...(activeParticipantsModalEvent.participant_sl_numbers || {}) };
-    currentAssigned.forEach((id, idx) => {
+    const activeSet = new Set(nextActiveIds);
+    const inactiveTail = (activeParticipantsModalEvent.assigned_participants || []).filter(
+      (id) => !activeSet.has(id)
+    );
+    const updatedAssigned = [...nextActiveIds, ...inactiveTail];
+    const updatedSerialMap: Record<string, string> = {
+      ...(activeParticipantsModalEvent.participant_sl_numbers || {}),
+    };
+    nextActiveIds.forEach((id, idx) => {
       updatedSerialMap[id] = String(idx + 1).padStart(2, '0');
     });
 
+    setIsSavingOrder(true);
     try {
       await dbService.updateEvent(activeParticipantsModalEvent.id, {
-        assigned_participants: currentAssigned,
+        assigned_participants: updatedAssigned,
         participant_sl_numbers: updatedSerialMap,
       });
 
       setEvents((prev) =>
         prev.map((e) =>
           e.id === activeParticipantsModalEvent.id
-            ? { ...e, assigned_participants: currentAssigned, participant_sl_numbers: updatedSerialMap }
+            ? {
+                ...e,
+                assigned_participants: updatedAssigned,
+                participant_sl_numbers: updatedSerialMap,
+              }
             : e
         )
       );
       showToast('Lineup reordered & renumbered.');
+      resetChangeOrderState();
     } catch (err) {
       console.error('Failed to reorder lineup:', err);
       showToast('Error updating lineup order.');
+      setIsSavingOrder(false);
     }
-  };
+  }, [activeParticipantsModalEvent, isChangingOrder, isSavingOrder, resetChangeOrderState, showToast]);
+
+  const handleParticipantPointerDown = useCallback(
+    (participantId: string, e: React.PointerEvent<HTMLElement>) => {
+      if (!isChangingOrder || isSavingOrder || draftOrderIdsRef.current.length <= 1) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      participantDragCleanupRef.current?.();
+
+      const captureEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let lastClientY = e.clientY;
+      let holdTimer: number | null = null;
+      let frameRafId: number | null = null;
+      let autoScrollRafId: number | null = null;
+      let isDragActive = false;
+      let preDragSnapshot: string[] | null = null;
+      let scrollEl: HTMLElement | null = null;
+
+      const applyDragFrame = (clientY: number) => {
+        const session = participantDragSessionRef.current;
+        const containerEl = participantListRef.current;
+        const draggedEl = participantRowRefs.current[participantId];
+        if (!session || session.participantId !== participantId || !containerEl || !draggedEl) return;
+
+        const containerRect = containerEl.getBoundingClientRect();
+        const pointerInContainerY = clientY - containerRect.top;
+        const pointerDeltaY = pointerInContainerY - session.startPointerInContainerY;
+        session.currentPointerDeltaY = pointerDeltaY;
+
+        const translateY = (session.originOffsetTop - draggedEl.offsetTop) + pointerDeltaY;
+        session.currentTranslateY = translateY;
+
+        const reduced = prefersReducedMotion();
+        draggedEl.style.willChange = 'transform';
+        draggedEl.style.transition = 'none';
+        draggedEl.style.transform = reduced
+          ? `translate3d(0, ${translateY}px, 0)`
+          : `translate3d(0, ${translateY}px, 0) scale(1.02)`;
+
+        const prev = draftOrderIdsRef.current;
+        const currentIdx = prev.findIndex((id) => id === participantId);
+        if (currentIdx === -1) return;
+
+        let targetIdx = currentIdx;
+        for (let i = 0; i < prev.length; i++) {
+          if (i === currentIdx) continue;
+          const rowEl = participantRowRefs.current[prev[i]];
+          if (!rowEl) continue;
+          const midpoint = rowEl.offsetTop + rowEl.offsetHeight / 2;
+          if (i < currentIdx && pointerInContainerY < midpoint) {
+            targetIdx = i;
+            break;
+          }
+          if (i > currentIdx && pointerInContainerY > midpoint) {
+            targetIdx = i;
+          }
+        }
+
+        if (targetIdx === currentIdx) return;
+        participantPendingFlipTopsRef.current = captureParticipantRowTops();
+        const next = [...prev];
+        const [moved] = next.splice(currentIdx, 1);
+        next.splice(targetIdx, 0, moved);
+        draftOrderIdsRef.current = next;
+        setDraftOrderIds(next);
+        triggerHaptic('tick');
+      };
+
+      const runAutoScrollTick = () => {
+        if (!isDragActive) {
+          autoScrollRafId = null;
+          return;
+        }
+        if (scrollEl && scrollEl.scrollHeight > scrollEl.clientHeight + 1) {
+          const rect = scrollEl.getBoundingClientRect();
+          const topZone = Math.min(104, rect.height * 0.22);
+          const bottomZone = Math.min(92, rect.height * 0.2);
+          const topEdge = rect.top + topZone;
+          const bottomEdge = rect.bottom - bottomZone;
+
+          let scrollDelta = 0;
+          if (lastClientY < topEdge && scrollEl.scrollTop > 0) {
+            const ratio = Math.min(1, Math.max(0, (topEdge - lastClientY) / topZone));
+            scrollDelta = -Math.max(2, Math.round(ratio * 14));
+          } else if (
+            lastClientY > bottomEdge &&
+            scrollEl.scrollTop + scrollEl.clientHeight < scrollEl.scrollHeight
+          ) {
+            const ratio = Math.min(1, Math.max(0, (lastClientY - bottomEdge) / bottomZone));
+            scrollDelta = Math.max(2, Math.round(ratio * 14));
+          }
+
+          if (scrollDelta !== 0) {
+            const prevTop = scrollEl.scrollTop;
+            scrollEl.scrollTop += scrollDelta;
+            if (scrollEl.scrollTop !== prevTop) {
+              applyDragFrame(lastClientY);
+            }
+          }
+        }
+        autoScrollRafId = window.requestAnimationFrame(runAutoScrollTick);
+      };
+
+      const preventTouchScroll = (touchEvt: TouchEvent) => {
+        if (isDragActive && touchEvt.cancelable) {
+          touchEvt.preventDefault();
+        }
+      };
+
+      const finish = () => {
+        if (holdTimer !== null) {
+          window.clearTimeout(holdTimer);
+          holdTimer = null;
+        }
+        if (frameRafId !== null) {
+          window.cancelAnimationFrame(frameRafId);
+          frameRafId = null;
+        }
+        if (autoScrollRafId !== null) {
+          window.cancelAnimationFrame(autoScrollRafId);
+          autoScrollRafId = null;
+        }
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        window.removeEventListener('touchmove', preventTouchScroll);
+
+        if (isDragActive) {
+          isDragActive = false;
+          try {
+            if (captureEl.hasPointerCapture(pointerId)) {
+              captureEl.releasePointerCapture(pointerId);
+            }
+          } catch {}
+
+          const current = draftOrderIdsRef.current;
+          if (
+            preDragSnapshot &&
+            (preDragSnapshot.length !== current.length ||
+              preDragSnapshot.some((id, idx) => id !== current[idx]))
+          ) {
+            const snapshotToPush = preDragSnapshot;
+            setOrderUndoStack((prev) => [...prev, snapshotToPush]);
+          }
+
+          const session = participantDragSessionRef.current;
+          const dropTranslateY =
+            session && session.participantId === participantId ? session.currentTranslateY : 0;
+          participantDragSessionRef.current = null;
+
+          const draggedEl = participantRowRefs.current[participantId];
+          const reduced = prefersReducedMotion();
+          if (draggedEl && !reduced) {
+            participantPendingDropSettleRef.current = {
+              participantId,
+              fromTranslateY: dropTranslateY,
+            };
+            setSettlingParticipantId(participantId);
+          } else if (draggedEl) {
+            draggedEl.style.transition = '';
+            draggedEl.style.transform = '';
+            draggedEl.style.willChange = '';
+          }
+          setDraggingParticipantId(null);
+        }
+
+        if (participantDragCleanupRef.current === finish) {
+          participantDragCleanupRef.current = null;
+        }
+      };
+
+      const onPointerMove = (moveEvt: PointerEvent) => {
+        if (moveEvt.pointerId !== pointerId) return;
+        lastClientY = moveEvt.clientY;
+        if (!isDragActive) {
+          if (Math.abs(moveEvt.clientY - startY) > 8 || Math.abs(moveEvt.clientX - startX) > 8) {
+            finish();
+          }
+          return;
+        }
+        if (frameRafId === null) {
+          frameRafId = window.requestAnimationFrame(() => {
+            frameRafId = null;
+            applyDragFrame(lastClientY);
+          });
+        }
+      };
+
+      holdTimer = window.setTimeout(() => {
+        holdTimer = null;
+        const containerEl = participantListRef.current;
+        const draggedEl = participantRowRefs.current[participantId];
+        if (!containerEl || !draggedEl) {
+          finish();
+          return;
+        }
+        isDragActive = true;
+        preDragSnapshot = [...draftOrderIdsRef.current];
+        scrollEl = findScrollableContainer(containerEl);
+        cancelParticipantRowAnim(participantId);
+        setSettlingParticipantId((prev) => (prev === participantId ? null : prev));
+
+        const containerRect = containerEl.getBoundingClientRect();
+        participantDragSessionRef.current = {
+          participantId,
+          originOffsetTop: draggedEl.offsetTop,
+          startPointerInContainerY: lastClientY - containerRect.top,
+          currentPointerDeltaY: 0,
+          currentTranslateY: 0,
+        };
+
+        const reduced = prefersReducedMotion();
+        draggedEl.style.willChange = 'transform';
+        if (!reduced) {
+          draggedEl.style.transition = 'none';
+          draggedEl.style.transform = 'translate3d(0, 0px, 0) scale(1)';
+          void draggedEl.offsetHeight;
+          draggedEl.style.transition = 'transform 150ms ease-out';
+          draggedEl.style.transform = 'translate3d(0, 0px, 0) scale(1.02)';
+        }
+
+        window.addEventListener('touchmove', preventTouchScroll, { passive: false });
+        try {
+          captureEl.setPointerCapture(pointerId);
+        } catch {}
+        setDraggingParticipantId(participantId);
+        triggerHaptic('tick');
+        autoScrollRafId = window.requestAnimationFrame(runAutoScrollTick);
+      }, 250);
+
+      participantDragCleanupRef.current = finish;
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    },
+    [
+      isChangingOrder,
+      isSavingOrder,
+      prefersReducedMotion,
+      captureParticipantRowTops,
+      findScrollableContainer,
+      cancelParticipantRowAnim,
+    ]
+  );
+
+  const handleMoveDraftParticipantByKey = useCallback(
+    (index: number, direction: -1 | 1) => {
+      if (!isChangingOrder || isSavingOrder) return;
+      const prev = draftOrderIdsRef.current;
+      const targetIdx = index + direction;
+      if (targetIdx < 0 || targetIdx >= prev.length) return;
+      const snapshot = [...prev];
+      participantPendingFlipTopsRef.current = captureParticipantRowTops();
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIdx, 0, moved);
+      draftOrderIdsRef.current = next;
+      setDraftOrderIds(next);
+      setOrderUndoStack((stack) => [...stack, snapshot]);
+      triggerHaptic('tick');
+    },
+    [isChangingOrder, isSavingOrder, captureParticipantRowTops]
+  );
 
   // ========================================================
   // 10. EVENT JUDGES MODAL MANAGEMENT WITH STRICT RULES
@@ -2339,7 +2896,7 @@ export function EventsTab({
                         onClick={() => {
                           setActiveParticipantsEventId(evt.id);
                           setParticipantSearch('');
-                          setParticipantViewMode('lineup');
+                          resetChangeOrderState();
                           setParticipantPickerSearch('');
                           setSelectedPickerParticipantIds([]);
                           setIsParticipantPickerOpen(true);
@@ -2355,7 +2912,7 @@ export function EventsTab({
                         onClick={() => {
                           setActiveParticipantsEventId(evt.id);
                           setParticipantSearch('');
-                          setParticipantViewMode('lineup');
+                          resetChangeOrderState();
                           setParticipantPickerSearch('');
                           setSelectedPickerParticipantIds([]);
                           setIsParticipantPickerOpen(false);
@@ -2843,16 +3400,20 @@ export function EventsTab({
         isOpen={Boolean(activeParticipantsModalEvent)}
         title={activeParticipantsModalEvent?.name || ''}
         subtitle="Participant roster & appearance sequence"
-        onBack={handleCloseParticipantsModal}
+        onBack={isChangingOrder ? resetChangeOrderState : handleCloseParticipantsModal}
         hasNestedOverlay={Boolean(
           isEventActionModalOpen || isParticipantPickerOpen || pendingEnrollWarning
         )}
         maxWidthClass="md:max-w-2xl"
-        primaryAction={{
-          label: 'Done',
-          onClick: handleCloseParticipantsModal,
-          variant: 'neutral',
-        }}
+        primaryAction={
+          isChangingOrder
+            ? undefined
+            : {
+                label: 'Done',
+                onClick: handleCloseParticipantsModal,
+                variant: 'neutral',
+              }
+        }
       >
         {activeParticipantsModalEvent &&
           (() => {
@@ -2860,11 +3421,12 @@ export function EventsTab({
             const isLocked = Boolean(activeParticipantsModalEvent.is_locked);
             const canAddParticipants =
               !isLocked && eventStatus !== 'ended' && eventStatus !== 'archived';
-            const isReorderLocked =
-              isLocked ||
-              eventStatus === 'active' ||
-              eventStatus === 'ended' ||
-              eventStatus === 'archived';
+            const canChangeOrder =
+              !isLocked &&
+              (eventStatus === 'draft' ||
+                eventStatus === 'upcoming' ||
+                eventStatus === 'ready' ||
+                eventStatus === 'paused');
 
             const assignedIds = (activeParticipantsModalEvent.assigned_participants || []).filter(
               (id) => activeParticipantIdSet.has(id)
@@ -2878,7 +3440,13 @@ export function EventsTab({
               .map((id) => activeParticipantMap.get(id))
               .filter((p): p is SupabaseParticipant => Boolean(p));
 
-            const isFiltering = participantSearch.trim() !== '';
+            const orderedParticipants = isChangingOrder
+              ? draftOrderIds
+                  .map((id) => activeParticipantMap.get(id))
+                  .filter((p): p is SupabaseParticipant => Boolean(p))
+              : enrolledList;
+
+            const isFiltering = !isChangingOrder && participantSearch.trim() !== '';
             const searchLower = participantSearch.toLowerCase();
             const filteredEnrolled = enrolledList.filter(
               (p) =>
@@ -2921,10 +3489,16 @@ export function EventsTab({
                   </div>
                 )}
 
-                {/* Single Primary Action + Participants-Only Running Order Toggle */}
-                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                {/* Primary Actions + Step 12 Change order / Undo / Done Bar */}
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2.5 ${
+                    isChangingOrder
+                      ? 'sticky top-0 z-40 -mx-1 px-1 py-2 bg-stone-50/95 dark:bg-black/95 backdrop-blur-sm border-b border-stone-200/80 dark:border-zinc-800/80'
+                      : ''
+                  }`}
+                >
                   <div className="flex items-center gap-3">
-                    {canAddParticipants && (
+                    {!isChangingOrder && canAddParticipants && (
                       <button
                         type="button"
                         onClick={() => {
@@ -2956,37 +3530,39 @@ export function EventsTab({
                   </div>
 
                   {enrolledList.length > 0 && (
-                    <div
-                      role="tablist"
-                      aria-label="Participant view mode"
-                      className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 rounded-xl"
-                    >
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={participantViewMode === 'lineup'}
-                        onClick={() => setParticipantViewMode('lineup')}
-                        className={`min-h-[36px] px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                          participantViewMode === 'lineup'
-                            ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
-                            : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
-                        }`}
-                      >
-                        Roster
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        aria-selected={participantViewMode === 'order'}
-                        onClick={() => setParticipantViewMode('order')}
-                        className={`min-h-[36px] px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                          participantViewMode === 'order'
-                            ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-white shadow-xs'
-                            : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
-                        }`}
-                      >
-                        Running Order
-                      </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isChangingOrder ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={orderUndoStack.length === 0 || isSavingOrder}
+                            onClick={handleUndoParticipantOrder}
+                            className="min-h-[44px] px-3.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs lg:text-sm font-bold text-zinc-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 active:scale-[0.98] transition-[transform,colors,opacity] duration-100 motion-reduce:transition-none disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                          >
+                            <Undo2 className="w-4 h-4 shrink-0" />
+                            <span>Undo</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSavingOrder}
+                            onClick={() => void handleFinishChangeOrder()}
+                            className="min-h-[44px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs lg:text-sm font-bold active:scale-[0.98] transition-[transform,colors,opacity] duration-100 motion-reduce:transition-none disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1.5 shadow-xs whitespace-nowrap shrink-0"
+                          >
+                            <Check className="w-4 h-4 shrink-0" />
+                            <span>Done</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={!canChangeOrder || enrolledList.length < 2}
+                          onClick={handleStartChangeOrder}
+                          className="min-h-[44px] px-3.5 rounded-xl border border-stone-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-xs lg:text-sm font-bold text-zinc-800 dark:text-zinc-100 hover:bg-stone-100 dark:hover:bg-zinc-800 active:scale-[0.98] transition-[transform,colors,opacity] duration-100 motion-reduce:transition-none disabled:opacity-40 disabled:bg-stone-100 dark:disabled:bg-zinc-900/60 disabled:text-zinc-400 dark:disabled:text-zinc-500 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <ArrowUpDown className="w-4 h-4 shrink-0" />
+                          <span>Change order</span>
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3004,80 +3580,78 @@ export function EventsTab({
                         : 'No competitors are enrolled in this event.'}
                     </p>
                   </div>
-                ) : participantViewMode === 'order' ? (
-                  /* RUNNING ORDER VIEW (Participants Only — Up/Down Buttons Only) */
-                  <div className="space-y-2.5">
-                    {isReorderLocked ? (
-                      <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-xs lg:text-sm font-semibold">
-                        <Lock className="w-4 h-4 shrink-0" />
-                        <span>
-                          Performance order is locked while the event is live, ended, or frozen.
-                        </span>
-                      </div>
-                    ) : (
-                      <p className="text-xs lg:text-sm text-zinc-500 dark:text-zinc-400 px-0.5">
-                        Use the Up and Down buttons to adjust performance order.
-                      </p>
-                    )}
-
-                    <div className="space-y-2">
-                      {enrolledList.map((p, idx) => {
-                        const orderSerial =
-                          activeParticipantsModalEvent.participant_sl_numbers?.[p.id] ||
-                          String(idx + 1).padStart(2, '0');
-                        return (
-                          <div
-                            key={p.id}
-                            className="bg-white dark:bg-zinc-900 border border-stone-200 dark:border-zinc-800 rounded-2xl p-3 flex items-center justify-between gap-3 shadow-xs"
-                          >
-                            <div className="flex items-center gap-3 min-w-0 flex-1">
-                              <div className="w-10 h-10 rounded-xl bg-indigo-500/10 dark:bg-indigo-500/15 border border-indigo-500/20 flex items-center justify-center font-mono font-bold text-xs lg:text-sm text-indigo-700 dark:text-indigo-300 tabular-nums shrink-0">
-                                #{orderSerial}
+                ) : isChangingOrder ? (
+                  /* STEP 12: CHANGE ORDER MODE (Dimmed Boxes, Delete Hidden, Press-and-Hold Drag + Auto-Scroll) */
+                  <div ref={participantListRef} className="relative space-y-2 select-none">
+                    {orderedParticipants.map((p, idx) => {
+                      const orderSerial = String(idx + 1).padStart(2, '0');
+                      const isDragging = draggingParticipantId === p.id;
+                      const isSettling = settlingParticipantId === p.id;
+                      return (
+                        <div
+                          key={p.id}
+                          ref={(el) => {
+                            participantRowRefs.current[p.id] = el;
+                          }}
+                          tabIndex={0}
+                          onPointerDown={(e) => handleParticipantPointerDown(p.id, e)}
+                          onContextMenu={(e) => e.preventDefault()}
+                          onKeyDown={(e) => {
+                            if (e.altKey && e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              handleMoveDraftParticipantByKey(idx, -1);
+                            } else if (e.altKey && e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              handleMoveDraftParticipantByKey(idx, 1);
+                            }
+                          }}
+                          className={`rounded-2xl p-3.5 flex items-center justify-between gap-2.5 select-none touch-pan-y cursor-grab active:cursor-grabbing ${
+                            isDragging
+                              ? 'relative z-30 opacity-100 bg-white dark:bg-zinc-900 border-2 border-indigo-500 ring-2 ring-indigo-500/25 shadow-xl'
+                              : isSettling
+                              ? 'relative z-20 opacity-90 bg-white dark:bg-zinc-900 border border-indigo-400/60 shadow-md'
+                              : 'opacity-60 bg-stone-100/80 dark:bg-zinc-900/55 border border-dashed border-stone-300 dark:border-zinc-700 shadow-none'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0 flex-1 pointer-events-none">
+                            <div
+                              className={`w-9 h-9 rounded-xl border flex items-center justify-center font-mono font-bold text-xs lg:text-sm tabular-nums shrink-0 ${
+                                isDragging
+                                  ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-700 dark:text-indigo-300'
+                                  : 'bg-stone-200/70 dark:bg-zinc-800 border-stone-300/80 dark:border-zinc-700/80 text-zinc-700 dark:text-zinc-300'
+                              }`}
+                            >
+                              #{orderSerial}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-bold text-zinc-900 dark:text-white truncate">
+                                {p.name}
                               </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="text-sm font-bold text-zinc-900 dark:text-white truncate">
-                                  {p.name}
-                                </div>
-                                <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] lg:text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                                  <span className="font-mono tabular-nums">
-                                    {p.identity_id || `P-${p.sl_no || '0000'}`}
-                                  </span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="truncate">
-                                    {p.school ? p.school : <span className="italic text-zinc-400">No school</span>}
-                                  </span>
-                                </div>
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] lg:text-sm text-zinc-500 dark:text-zinc-400 mt-0.5">
+                                <span className="font-mono tabular-nums">
+                                  {p.identity_id || `P-${p.sl_no || '0000'}`}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {p.school ? p.school : <span className="italic text-zinc-400">No school</span>}
+                                </span>
                               </div>
                             </div>
-
-                            {!isReorderLocked && (
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={idx === 0}
-                                  onClick={() => handleReorderParticipant(idx, idx - 1)}
-                                  title="Move earlier in lineup"
-                                  aria-label={`Move ${p.name} up`}
-                                  className="min-w-[44px] min-h-[44px] rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-950 flex items-center justify-center text-zinc-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-[transform,colors] duration-100 motion-reduce:transition-none"
-                                >
-                                  <ChevronUp className="w-4 h-4" />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={idx === enrolledList.length - 1}
-                                  onClick={() => handleReorderParticipant(idx, idx + 1)}
-                                  title="Move later in lineup"
-                                  aria-label={`Move ${p.name} down`}
-                                  className="min-w-[44px] min-h-[44px] rounded-xl border border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-zinc-950 flex items-center justify-center text-zinc-700 dark:text-zinc-200 hover:bg-stone-100 dark:hover:bg-zinc-800 active:scale-95 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-[transform,colors] duration-100 motion-reduce:transition-none"
-                                >
-                                  <ChevronDown className="w-4 h-4" />
-                                </button>
-                              </div>
-                            )}
                           </div>
-                        );
-                      })}
-                    </div>
+
+                          <div
+                            aria-hidden="true"
+                            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl shrink-0 pointer-events-none ${
+                              isDragging
+                                ? 'text-indigo-600 dark:text-indigo-400'
+                                : 'text-zinc-400 dark:text-zinc-500'
+                            }`}
+                          >
+                            <GripVertical className="w-5 h-5" />
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : (
                   /* ROSTER VIEW */

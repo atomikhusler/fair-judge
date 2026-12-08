@@ -102,6 +102,7 @@ export interface TieRoundResultPayload {
   still_tied?: boolean;
   low_judge_warning?: boolean;
   shared_first_mode?: SharedFirstMode;
+  resolved_after_event_end?: boolean;
   submitted_judge_count?: number;
   total_grades?: number;
   placements?: TieRoundPlacement[];

@@ -67,6 +67,7 @@ import {
   type OrganiserStaleRoundRef,
 } from '../TieStatusChip';
 import { evaluateTieChipGate } from '../../../lib/tieBreakerEngine';
+import { computeFinalEventRankings, getUnresolvedTieGroups } from '../../../lib/tieDecisionEngine';
 
 function formatNoticeTime(iso?: string, fallbackMs?: number): string {
   const ms = iso ? Date.parse(iso) : NaN;
@@ -320,24 +321,58 @@ export const EventCard = React.memo(function EventCard({
     ? confirmedAbsentIds.has(justPerformedParticipant.id)
     : false;
 
-  // Podium calculations for Ended status (exclude confirmed Absent participants)
+  // Podium calculations for Ended status using unified 5-step ranking rules
   const top3Podium = useMemo(() => {
-    const rankedList = eventParticipants
-      .filter((p) => !confirmedAbsentIds.has(p.id))
-      .map((p) => {
-        const pScores = eventScores.filter((s) => s.participant_id === p.id);
-        const totalScore = pScores.reduce((sum, s) => sum + (Number(s.total_score) || 0), 0);
-        const avgScore = pScores.length > 0 ? Number((totalScore / pScores.length).toFixed(1)) : 0;
-        return {
-          participant: p,
-          totalScore,
-          avgScore,
-          scoresReceived: pScores.length,
-        };
-      });
-    rankedList.sort((a, b) => b.totalScore - a.totalScore);
-    return rankedList.filter((r) => r.scoresReceived > 0).slice(0, 3);
-  }, [eventParticipants, eventScores, confirmedAbsentIds]);
+    const ranked = computeFinalEventRankings({
+      participants: eventParticipants,
+      scores: eventScores,
+      assignedJudgesCount: requiredJudgesCount,
+      absentParticipantIds: confirmedAbsentIds,
+      activeJudgeIds,
+      tieRounds: tieSummary?.rounds,
+      eventId: event.id,
+    });
+    return ranked
+      .filter((r) => r.rank >= 1 && r.rank <= 3)
+      .map((r) => ({
+        participant: r,
+        rank: r.rank,
+        totalScore: r.pScores.reduce((sum, s) => sum + (Number(s.total_score) || 0), 0),
+        avgScore: r.avgScore,
+        scoresReceived: r.judgeCount,
+      }));
+  }, [
+    event.id,
+    eventParticipants,
+    eventScores,
+    requiredJudgesCount,
+    confirmedAbsentIds,
+    activeJudgeIds,
+    tieSummary?.rounds,
+  ]);
+
+  const isLegacyEndedEvent = event.is_archived !== true && event.status === 'ended';
+  const endedUnresolvedTies = useMemo(() => {
+    if (!isLegacyEndedEvent) return [];
+    return getUnresolvedTieGroups({
+      participants: eventParticipants,
+      scores: eventScores,
+      assignedJudgesCount: requiredJudgesCount,
+      absentParticipantIds: confirmedAbsentIds,
+      activeJudgeIds,
+      tieRounds: tieSummary?.rounds,
+      eventId: event.id,
+    });
+  }, [
+    isLegacyEndedEvent,
+    event.id,
+    eventParticipants,
+    eventScores,
+    requiredJudgesCount,
+    confirmedAbsentIds,
+    activeJudgeIds,
+    tieSummary?.rounds,
+  ]);
 
   const getParticipantDisplayName = (
     participant: SupabaseParticipant,
@@ -752,6 +787,37 @@ export const EventCard = React.memo(function EventCard({
                 </span>
               </div>
 
+              {/* Legacy Ended Event Unresolved Tie Warning (status === 'ended', not archived) */}
+              {isLegacyEndedEvent && endedUnresolvedTies.length > 0 && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2.5"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <span className="text-xs lg:text-sm font-semibold text-amber-900 dark:text-amber-200">
+                      This event ended with an unresolved tie.
+                    </span>
+                  </div>
+                  {onTieChipClick && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onTieChipClick(event, {
+                          rounds: tieSummary?.rounds || [],
+                          liveTieGroups: tieSummary?.liveTieGroups || [],
+                          staleRounds: tieSummary?.staleRounds || [],
+                        });
+                      }}
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs lg:text-sm font-bold whitespace-nowrap transition-colors cursor-pointer"
+                    >
+                      Resolve tie
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Podium Standings */}
               {top3Podium.length === 0 ? (
                 <div className="p-3 rounded-xl bg-stone-50 dark:bg-zinc-800/40 border border-stone-100 dark:border-zinc-800 text-center text-xs lg:text-sm text-stone-500 dark:text-zinc-400">
@@ -764,89 +830,57 @@ export const EventCard = React.memo(function EventCard({
                     Official Podium Results
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                    {/* 1st Place */}
-                    {top3Podium[0] && (
-                      <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-lg">🥇</span>
-                          <div className="min-w-0">
-                            <div className="text-xs lg:text-sm font-black text-stone-900 dark:text-white truncate">
-                              <span className="font-mono text-amber-700 dark:text-amber-400 font-bold mr-1">
-                                [ID: {top3Podium[0].participant.identity_id || `P-${top3Podium[0].participant.sl_no}`}]
-                              </span>
-                              <span>{getParticipantDisplayName(top3Podium[0].participant, event)}</span>
-                            </div>
-                            <div className="text-[10px] lg:text-xs text-amber-700 dark:text-amber-300 font-bold">
-                              1st Place
-                            </div>
-                          </div>
-                        </div>
-                        <div className="text-right flex-shrink-0">
-                          <div className="text-xs sm:text-sm font-black text-stone-900 dark:text-white tabular-nums whitespace-nowrap">
-                            {top3Podium[0].totalScore}
-                          </div>
-                          <div className="text-[9px] lg:text-xs text-stone-400 dark:text-zinc-500 font-bold uppercase">
-                            pts
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                    {top3Podium.map((entry) => {
+                      const isFirst = entry.rank === 1;
+                      const isSecond = entry.rank === 2;
+                      const cardClass = isFirst
+                        ? 'bg-amber-500/10 border-amber-500/30'
+                        : isSecond
+                        ? 'bg-stone-100/80 dark:bg-zinc-800/60 border-stone-200 dark:border-zinc-700/80'
+                        : 'bg-amber-900/10 dark:bg-amber-950/30 border-amber-900/20 dark:border-amber-900/40';
+                      const idClass = isFirst
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : isSecond
+                        ? 'text-stone-500 dark:text-zinc-400'
+                        : 'text-amber-800 dark:text-amber-400';
+                      const labelClass = isFirst
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : isSecond
+                        ? 'text-stone-500 dark:text-zinc-400'
+                        : 'text-amber-800 dark:text-amber-400';
+                      const medal = isFirst ? '🥇' : isSecond ? '🥈' : '🥉';
+                      const placeLabel = isFirst ? '1st Place' : isSecond ? '2nd Place' : '3rd Place';
 
-                    {/* 2nd Place */}
-                    {top3Podium[1] && (
-                      <div className="p-2.5 rounded-xl bg-stone-100/80 dark:bg-zinc-800/60 border border-stone-200 dark:border-zinc-700/80 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-lg">🥈</span>
-                          <div className="min-w-0">
-                            <div className="text-xs lg:text-sm font-black text-stone-900 dark:text-white truncate">
-                              <span className="font-mono text-stone-500 dark:text-zinc-400 font-bold mr-1">
-                                [ID: {top3Podium[1].participant.identity_id || `P-${top3Podium[1].participant.sl_no}`}]
-                              </span>
-                              <span>{getParticipantDisplayName(top3Podium[1].participant, event)}</span>
-                            </div>
-                            <div className="text-[10px] lg:text-xs text-stone-500 dark:text-zinc-400 font-bold">
-                              2nd Place
+                      return (
+                        <div
+                          key={entry.participant.id}
+                          className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${cardClass}`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-lg">{medal}</span>
+                            <div className="min-w-0">
+                              <div className="text-xs lg:text-sm font-black text-stone-900 dark:text-white truncate">
+                                <span className={`font-mono font-bold mr-1 ${idClass}`}>
+                                  [ID: {entry.participant.identity_id || `P-${entry.participant.sl_no}`}]
+                                </span>
+                                <span>{getParticipantDisplayName(entry.participant, event)}</span>
+                              </div>
+                              <div className={`text-[10px] lg:text-xs font-bold ${labelClass}`}>
+                                {placeLabel}
+                              </div>
                             </div>
                           </div>
-                        </div>
-                        <div className="text-right flex-shrink-0">
-                          <div className="text-xs sm:text-sm font-black text-stone-900 dark:text-white tabular-nums whitespace-nowrap">
-                            {top3Podium[1].totalScore}
-                          </div>
-                          <div className="text-[9px] lg:text-xs text-stone-400 dark:text-zinc-500 font-bold uppercase">
-                            pts
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* 3rd Place */}
-                    {top3Podium[2] && (
-                      <div className="p-2.5 rounded-xl bg-amber-900/10 dark:bg-amber-950/30 border border-amber-900/20 dark:border-amber-900/40 flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-lg">🥉</span>
-                          <div className="min-w-0">
-                            <div className="text-xs lg:text-sm font-black text-stone-900 dark:text-white truncate">
-                              <span className="font-mono text-amber-800 dark:text-amber-400 font-bold mr-1">
-                                [ID: {top3Podium[2].participant.identity_id || `P-${top3Podium[2].participant.sl_no}`}]
-                              </span>
-                              <span>{getParticipantDisplayName(top3Podium[2].participant, event)}</span>
+                          <div className="text-right flex-shrink-0">
+                            <div className="text-xs sm:text-sm font-black text-stone-900 dark:text-white tabular-nums whitespace-nowrap">
+                              {entry.totalScore}
                             </div>
-                            <div className="text-[10px] lg:text-xs text-amber-800 dark:text-amber-400 font-bold">
-                              3rd Place
+                            <div className="text-[9px] lg:text-xs text-stone-400 dark:text-zinc-500 font-bold uppercase">
+                              pts
                             </div>
                           </div>
                         </div>
-                        <div className="text-right flex-shrink-0">
-                          <div className="text-xs sm:text-sm font-black text-stone-900 dark:text-white tabular-nums whitespace-nowrap">
-                            {top3Podium[2].totalScore}
-                          </div>
-                          <div className="text-[9px] lg:text-xs text-stone-400 dark:text-zinc-500 font-bold uppercase">
-                            pts
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
                 </div>
               )}

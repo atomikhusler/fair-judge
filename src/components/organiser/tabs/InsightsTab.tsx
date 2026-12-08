@@ -25,13 +25,14 @@ import {
 } from 'lucide-react';
 import { 
   Organization, 
+  ParticipantAbsence,
   SupabaseEvent, 
   SupabaseJudge, 
   SupabaseParticipant, 
   SupabaseScore,
-  TieBreakerMethod
+  TieRound
 } from '../../../lib/supabaseTypes';
-import { dbService, subscribeToDatabase } from '../../../lib/supabase';
+import { callSecuredReadRpc, dbService, subscribeToDatabase } from '../../../lib/supabase';
 import { registerSyncCadence } from '../../../lib/syncEngine';
 import { eventBus, areRecordsEqual } from '../../../lib/eventBus';
 import { DB_TABLES, matchesDbTable } from '../../../lib/dbTables';
@@ -42,9 +43,11 @@ import { escapeHtml } from '../../../lib/htmlEscape';
 import { safeCell } from '../../../lib/excelSafe';
 import {
   buildDeduplicatedEventData,
-  computeEventTieBreakerSuggestions,
+  formatFairnessParticipantLabel,
   type TieBreakerSuggestionItem,
 } from '../../../lib/rules';
+import { computeFinalEventRankings, getUnresolvedTieGroups } from '../../../lib/tieDecisionEngine';
+import { TieManagerScreen } from '../TieManagerScreen';
 
 interface InsightsTabProps {
   organization: Organization;
@@ -76,6 +79,11 @@ export function InsightsTab({ organization }: InsightsTabProps) {
   const [allScores, setAllScores] = useState<SupabaseScore[]>(() =>
     dbService.getCachedScores(organization.org_id)
   );
+  const [absences, setAbsences] = useState<ParticipantAbsence[]>(() =>
+    dbService.getCachedAbsences(organization.org_id)
+  );
+  const [tieRounds, setTieRounds] = useState<TieRound[]>([]);
+  const [tieManagerEventId, setTieManagerEventId] = useState<string | null>(null);
   // Accordion state for Stats section
   const [expandedEvents, setExpandedEvents] = useState<Record<string, boolean>>({});
 
@@ -101,12 +109,17 @@ export function InsightsTab({ organization }: InsightsTabProps) {
       if (force) setIsRetryingRead(true);
 
       try {
-        const [eventsRes, judgesRes, participantsRes, scoresRes] = await Promise.all([
-          dbService.getEventsResult(organization.org_id, force),
-          dbService.getJudgesResult(organization.org_id, force),
-          dbService.getParticipantsResult(organization.org_id, force),
-          dbService.getOrgScoresResult(organization.org_id, force),
-        ]);
+        const [eventsRes, judgesRes, participantsRes, scoresRes, absencesRes, tieRoundsRes] =
+          await Promise.all([
+            dbService.getEventsResult(organization.org_id, force),
+            dbService.getJudgesResult(organization.org_id, force),
+            dbService.getParticipantsResult(organization.org_id, force),
+            dbService.getOrgScoresResult(organization.org_id, force),
+            dbService.getAbsencesResult(organization.org_id, force),
+            (typeof navigator === 'undefined' || navigator.onLine
+              ? callSecuredReadRpc('tie_rounds_list_organiser', { p_event_id: null }).catch(() => null)
+              : Promise.resolve(null)) as Promise<{ ok?: boolean; rounds?: TieRound[] } | null>,
+          ]);
 
         if (reqId !== loadRequestIdRef.current) return;
 
@@ -116,6 +129,11 @@ export function InsightsTab({ organization }: InsightsTabProps) {
           areRecordsEqual(prev, participantsRes.data) ? prev : participantsRes.data
         );
         setAllScores((prev) => (areRecordsEqual(prev, scoresRes.data) ? prev : scoresRes.data));
+        setAbsences((prev) => (areRecordsEqual(prev, absencesRes.data) ? prev : absencesRes.data));
+        if (tieRoundsRes && Array.isArray(tieRoundsRes.rounds)) {
+          const nextRounds = tieRoundsRes.rounds;
+          setTieRounds((prev) => (areRecordsEqual(prev, nextRounds) ? prev : nextRounds));
+        }
 
         const firstFailure = [eventsRes, judgesRes, participantsRes, scoresRes].find((r) => !r.ok);
         if (firstFailure) {
@@ -142,6 +160,7 @@ export function InsightsTab({ organization }: InsightsTabProps) {
     setJudges(dbService.getCachedJudges(organization.org_id));
     setParticipants(dbService.getCachedParticipants(organization.org_id));
     setAllScores(dbService.getCachedScores(organization.org_id));
+    setAbsences(dbService.getCachedAbsences(organization.org_id));
 
     const unsubBus = eventBus.on('cache_updated', (payload) => {
       const table = payload?.table;
@@ -169,10 +188,17 @@ export function InsightsTab({ organization }: InsightsTabProps) {
           return areRecordsEqual(prev, next) ? prev : next;
         });
       }
+      if (!table || table === 'participant_absences') {
+        setAbsences((prev) => {
+          const next = dbService.getCachedAbsences(organization.org_id);
+          return areRecordsEqual(prev, next) ? prev : next;
+        });
+      }
     });
 
     const unsubDb = subscribeToDatabase((table) => {
       if (
+        table === 'participant_absences' ||
         matchesDbTable(
           table,
           DB_TABLES.EVENTS,
@@ -215,10 +241,34 @@ export function InsightsTab({ organization }: InsightsTabProps) {
   const judgeMap = useMemo(() => new Map(judges.map((j) => [j.id, j])), [judges]);
   const participantMap = useMemo(() => new Map(participants.map((p) => [p.id, p])), [participants]);
 
-  // --- DEDUPLICATED ACTIVE-ONLY EVENT DATA & EXISTING ORG SETTINGS ---
-  const blindJudgingEnabled = Boolean(organization.blind_judging_enabled);
-  const tieBreakerEnabled = Boolean(organization.tie_breaker_enabled);
-  const tieBreakerMethod: TieBreakerMethod = organization.tie_breaker_method || 'olympic';
+  // --- DEDUPLICATED ACTIVE-ONLY EVENT DATA ---
+  const confirmedAbsentByEvent = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const a of absences) {
+      if (a.status !== 'confirmed') continue;
+      let set = map.get(a.event_id);
+      if (!set) {
+        set = new Set<string>();
+        map.set(a.event_id, set);
+      }
+      set.add(a.participant_id);
+    }
+    return map;
+  }, [absences]);
+
+  const tieRoundsByEvent = useMemo(() => {
+    const map = new Map<string, TieRound[]>();
+    for (const r of tieRounds) {
+      if (!r?.event_id) continue;
+      let list = map.get(r.event_id);
+      if (!list) {
+        list = [];
+        map.set(r.event_id, list);
+      }
+      list.push(r);
+    }
+    return map;
+  }, [tieRounds]);
 
   const dedupedEvents = useMemo(
     () => buildDeduplicatedEventData(events, judges, participants, allScores),
@@ -230,72 +280,80 @@ export function InsightsTab({ organization }: InsightsTabProps) {
     [dedupedEvents]
   );
 
-  // --- DERIVED EVENT STANDINGS (Active-only, Deduplicated, Absent-excluded) ---
+  // --- DERIVED EVENT STANDINGS (Unified 5-step ranking rules with published tie rounds) ---
   const eventStandings = useMemo(() => {
     return dedupedEvents.map((ed) => {
-      const { event: ev, activeJudges, activeParticipantById, scoresByParticipant, deduplicatedScores } = ed;
+      const { event: ev, activeJudges, activeParticipants, deduplicatedScores } = ed;
+      const confirmedAbsentIds = confirmedAbsentByEvent.get(ev.id);
+      const eventTieRounds = tieRoundsByEvent.get(ev.id);
 
-      // Step 1: calculate raw totals and averages from deduplicated valid ballots only
-      const unranked: Array<Omit<ParticipantStanding, 'rank' | 'isTied'>> = Array.from(
-        scoresByParticipant.entries()
-      )
-        .map(([pId, scores]) => {
-          const p = activeParticipantById.get(pId);
-          if (!p || scores.length === 0) return null;
-          const rawTotal = scores.reduce((sum, s) => sum + (Number(s.total_score) || 0), 0);
-          const averageScore = rawTotal / scores.length;
-          return {
-            participant: p,
-            ballotCount: scores.length,
-            rawTotal,
-            averageScore,
-          };
-        })
-        .filter((item): item is Omit<ParticipantStanding, 'rank' | 'isTied'> => item !== null)
-        .sort((a, b) => b.averageScore - a.averageScore || b.rawTotal - a.rawTotal);
+      const ranked = computeFinalEventRankings({
+        participants: activeParticipants,
+        scores: deduplicatedScores,
+        assignedJudgesCount: activeJudges.length,
+        absentParticipantIds: confirmedAbsentIds,
+        activeJudgeIds: activeJudges.map((j) => j.id),
+        tieRounds: eventTieRounds,
+        eventId: ev.id,
+      });
 
-      // Step 2: Strict Competition Ranking with Shared Tie Ranks (never auto-mutated)
-      const standings: ParticipantStanding[] = [];
-      for (let i = 0; i < unranked.length; i++) {
-        const current = unranked[i];
-        let rank = i + 1;
-        let isTied = false;
-
-        if (i > 0) {
-          const prev = unranked[i - 1];
-          if (Math.abs(current.averageScore - prev.averageScore) < 0.001) {
-            rank = standings[i - 1].rank;
-            isTied = true;
-            standings[i - 1].isTied = true;
-          }
-        }
-        standings.push({ ...current, rank, isTied });
+      const rankCounts = new Map<number, number>();
+      for (const row of ranked) {
+        rankCounts.set(row.rank, (rankCounts.get(row.rank) || 0) + 1);
       }
 
-      // Step 3: Read-only tie-breaker suggestions linked to existing organisation settings
-      const statusLower = String(ev.status || '').toLowerCase();
-      const isConcluded = statusLower === 'ended' || statusLower === 'archived';
-      const hasTies = standings.some((s) => s.isTied);
-      const tieBreakerSuggestions: TieBreakerSuggestionItem[] =
-        tieBreakerEnabled && isConcluded && hasTies
-          ? computeEventTieBreakerSuggestions({
-              event: ev,
-              standings,
-              deduplicatedEventScores: deduplicatedScores,
-              activeAssignedJudgesCount: activeJudges.length,
-              tieBreakerEnabled,
-              tieBreakerMethod,
-              blindJudgingEnabled,
-            })
-          : [];
+      const standings: ParticipantStanding[] = ranked.map((row) => ({
+        participant: row,
+        ballotCount: row.judgeCount,
+        rawTotal: row.pScores.reduce((sum, s) => sum + (Number(s.total_score) || 0), 0),
+        averageScore: row.avgScore,
+        rank: row.rank,
+        isTied: (rankCounts.get(row.rank) || 0) >= 2,
+      }));
+
+      const tieBreakerSuggestions: TieBreakerSuggestionItem[] = [];
+      const isLegacyEnded = ev.is_archived !== true && ev.status === 'ended';
+      const unresolvedTieCount = isLegacyEnded
+        ? getUnresolvedTieGroups({
+            participants: activeParticipants,
+            scores: deduplicatedScores,
+            assignedJudgesCount: activeJudges.length,
+            absentParticipantIds: confirmedAbsentIds,
+            activeJudgeIds: activeJudges.map((j) => j.id),
+            tieRounds: eventTieRounds,
+            eventId: ev.id,
+          }).length
+        : 0;
 
       return {
         event: ev,
         standings,
         tieBreakerSuggestions,
+        unresolvedTieCount,
       };
     });
-  }, [dedupedEvents, tieBreakerEnabled, tieBreakerMethod, blindJudgingEnabled]);
+  }, [dedupedEvents, confirmedAbsentByEvent, tieRoundsByEvent]);
+
+  const tieManagerEvent = useMemo(
+    () => (tieManagerEventId ? events.find((e) => e.id === tieManagerEventId) || null : null),
+    [tieManagerEventId, events]
+  );
+
+  const tieManagerDeduped = useMemo(
+    () => (tieManagerEvent ? dedupedEventMap.get(tieManagerEvent.id) || null : null),
+    [tieManagerEvent, dedupedEventMap]
+  );
+
+  const getParticipantDisplayName = useCallback(
+    (participant: SupabaseParticipant, evt?: SupabaseEvent): string => {
+      const isBlind = Boolean(
+        organization.blind_judging_enabled ||
+          (evt as unknown as { blind_judging_enabled?: boolean })?.blind_judging_enabled
+      );
+      return formatFairnessParticipantLabel(participant, isBlind);
+    },
+    [organization.blind_judging_enabled]
+  );
 
   // --- SECTION C DERIVATIONS: ABSENTEES (Aligned with Phase 4: ended/archived + 0 valid ballots) ---
   const absenteesList = useMemo(() => {
@@ -1034,7 +1092,7 @@ export function InsightsTab({ organization }: InsightsTabProps) {
 
   // --- READ-ONLY TIE-BREAKER SUGGESTION RENDERER (Results & Stats concluded events) ---
   const renderTieBreakerSuggestions = (suggestions: TieBreakerSuggestionItem[]) => {
-    if (!tieBreakerEnabled || suggestions.length === 0) return null;
+    if (suggestions.length === 0) return null;
 
     const showsParticipantNames = suggestions.some(
       (s) =>
@@ -1054,7 +1112,7 @@ export function InsightsTab({ organization }: InsightsTabProps) {
           </span>
         </div>
 
-        {blindJudgingEnabled && showsParticipantNames && (
+        {Boolean(organization.blind_judging_enabled) && showsParticipantNames && (
           <div className="p-2 rounded-lg bg-sky-500/10 border border-sky-500/20 text-[11px] lg:text-xs text-sky-900 dark:text-sky-200 flex items-start gap-1.5">
             <Info className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
             <span>
@@ -1215,7 +1273,7 @@ export function InsightsTab({ organization }: InsightsTabProps) {
             ) : (
               eventStandings
                 .filter((es) => es.event.status === 'ended' || es.event.status === 'archived')
-                .map(({ event, standings, tieBreakerSuggestions }) => {
+                .map(({ event, standings, tieBreakerSuggestions, unresolvedTieCount }) => {
                   const podiumWinners = standings.filter((s) => s.rank <= 3);
 
                   return (
@@ -1237,6 +1295,27 @@ export function InsightsTab({ organization }: InsightsTabProps) {
                           Concluded
                         </span>
                       </div>
+
+                      {unresolvedTieCount > 0 && (
+                        <div
+                          role="alert"
+                          className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2.5"
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                            <span className="text-xs lg:text-sm font-semibold text-amber-900 dark:text-amber-200">
+                              This event ended with an unresolved tie.
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setTieManagerEventId(event.id)}
+                            className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs lg:text-sm font-bold whitespace-nowrap transition-colors cursor-pointer"
+                          >
+                            Resolve tie
+                          </button>
+                        </div>
+                      )}
 
                       {/* Podium Cards (1st, 2nd, 3rd) */}
                       {podiumWinners.length === 0 ? (
@@ -1358,7 +1437,7 @@ export function InsightsTab({ organization }: InsightsTabProps) {
 
             {/* Collapsible Event Accordions */}
             <div className="space-y-3">
-              {eventStandings.map(({ event, standings, tieBreakerSuggestions }) => {
+              {eventStandings.map(({ event, standings, tieBreakerSuggestions, unresolvedTieCount }) => {
                 const isExpanded = !!expandedEvents[event.id];
                 const deduped = dedupedEventMap.get(event.id);
                 const evScores = deduped ? deduped.deduplicatedScores : [];
@@ -1434,6 +1513,27 @@ export function InsightsTab({ organization }: InsightsTabProps) {
                             </div>
                           )}
                         </div>
+
+                        {unresolvedTieCount > 0 && (
+                          <div
+                            role="alert"
+                            className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2.5"
+                          >
+                            <div className="flex items-start gap-2 min-w-0">
+                              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                              <span className="text-xs lg:text-sm font-semibold text-amber-900 dark:text-amber-200">
+                                This event ended with an unresolved tie.
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setTieManagerEventId(event.id)}
+                              className="min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs lg:text-sm font-bold whitespace-nowrap transition-colors cursor-pointer"
+                            >
+                              Resolve tie
+                            </button>
+                          </div>
+                        )}
 
                         {isConcludedEvent && renderTieBreakerSuggestions(tieBreakerSuggestions)}
 
@@ -1943,6 +2043,19 @@ export function InsightsTab({ organization }: InsightsTabProps) {
           </div>
         )}
       </div>
+
+      <TieManagerScreen
+        event={tieManagerEvent}
+        organization={organization}
+        eventParticipants={tieManagerDeduped?.activeParticipants || []}
+        eventScores={tieManagerDeduped?.deduplicatedScores || []}
+        assignedJudgesCount={tieManagerDeduped?.activeJudges.length || 0}
+        getParticipantDisplayName={getParticipantDisplayName}
+        onClose={() => setTieManagerEventId(null)}
+        onTieDataChanged={() => {
+          void loadData(true);
+        }}
+      />
     </div>
   );
 }

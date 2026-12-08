@@ -66,7 +66,7 @@ Rules:
 - **Files**: `src/components/organiser/TieManagerScreen.tsx`, `src/lib/tieDecisionEngine.ts`, `src/lib/tieBreakerEngine.ts`, `sql/17.8.4-shared-first-mode.sql`
 - **Change**: Require explicit organiser permission for Shared 1st, then ask each time whether the next place is 2nd (continuous: two 1sts, one 2nd, one 3rd) or 3rd (standard: two 1sts, no 2nd, one 3rd). Display the resulting rank table and require organiser confirmation; write `sql/17.8.4-shared-first-mode.sql` for owner to run.
 - **Check**: `npm run build` and `npm run lint` + owner runs `sql/17.8.4-shared-first-mode.sql`; Phone test: create a tie for 1st, choose Shared places, test choosing "2nd" vs "3rd", verify the preview ranks match, and confirm.
-- **Status**: WAITING FOR OWNER TEST
+- **Status**: DONE (accepted by owner after phone test)
 
 ## Step 7: Ties Below Prize Places (Warning Only)
 - **Files**: `src/components/organiser/tabs/LiveTab.tsx`
@@ -78,19 +78,19 @@ Rules:
 - **Files**: `src/lib/tieBreakerEngine.ts`, `src/lib/tieBreakerEngine.worker.ts`, `src/lib/tieDecisionEngine.ts`, `src/lib/projector/projectorRanking.ts`
 - **Change**: Enforce standard competition ranking (`1, 2, 2, 4`) everywhere by default, and switch to continuous ranking (`1, 1, 2, 3`) only when a Shared 1st decision chose 2nd as the next place.
 - **Check**: `npm run build` and `npm run lint`; Phone test: verify a tie at 2nd place ranks `1, 2, 2, 4` by default, and a Shared 1st with "next place 2nd" ranks `1, 1, 2, 3`.
-- **Status**: TODO
+- **Status**: WAITING FOR OWNER TEST
 
 ## Step 9: D2 — Legacy Ended Events with Unresolved Tie
 - **Files**: `src/components/organiser/TieManagerScreen.tsx`, `src/components/organiser/tabs/LiveTab.tsx`, `src/components/organiser/tabs/InsightsTab.tsx`, `src/lib/tieDecisionEngine.ts`, `src/lib/supabase.ts`
 - **Change**: Handle legacy already-ended events that have an unresolved tie using Option A: allow the organiser to resolve the tie after event end by entering a written reason, display a clear warning that the event already ended, and log the action as "resolved after event end".
 - **Check**: `npm run build` and `npm run lint`; Phone test: open an already-ended legacy event with an unresolved tie, verify the warning appears, resolve with a written reason, and confirm it logs as "resolved after event end".
-- **Status**: TODO
+- **Status**: DONE (accepted by owner after SQL verify and phone test)
 
 ## Step 10: Not Ready Tag (Judge-Side Only)
 - **Files**: `src/components/judge/ScoringPanel.tsx`, `src/lib/offlineQueue.ts`
 - **Change**: Add judge-local "Not Ready" action that moves the participant to the bottom of that judge's list with a "Not Ready" badge while keeping the organiser's original position number. One tap unmarks it, and no server write is made.
 - **Check**: `npm run build` and `npm run lint`; Phone test: on judge screen, mark participant #2 Not Ready, confirm they move to the bottom keeping `#2` with a "Not Ready" tag, tap once to unmark, and confirm zero network/server requests occur.
-- **Status**: TODO
+- **Status**: WAITING FOR OWNER TEST
 
 ## Step 11: Score One by One Mode (Per Event, Server Enforced)
 - **Files**: `src/components/organiser/tabs/EventsTab.tsx`, `src/components/organiser/tabs/LiveTab.tsx`, `src/components/judge/ScoringPanel.tsx`, `src/lib/supabase.ts`, `src/lib/supabaseTypes.ts`, `sql/17.8.5-score-one-by-one.sql`
@@ -102,7 +102,7 @@ Rules:
 - **Files**: `src/components/organiser/tabs/EventsTab.tsx`, `src/lib/supabase.ts`
 - **Change**: Add "Change order" button in Events tab. While active: hide Delete buttons, dim participant boxes, allow press-and-hold drag to reorder with automatic scrolling when dragging near the top or bottom edges, and show "Done" and "Undo" buttons. Enable only before event start or while paused; grey it out while running, and warn if judges have already started scoring.
 - **Check**: `npm run build` and `npm run lint`; Phone test: on a paused/not-started event with a long participant list, tap "Change order", press-and-hold drag near top and bottom edges to verify auto-scroll, tap Undo, reorder again, tap Done; verify button is greyed out while running.
-- **Status**: TODO
+- **Status**: WAITING FOR OWNER TEST
 
 ## Step 13: Re-Compete Judge Screen (A–E Grades, Sealed Marks, Offline Drop, Close Flag)
 - **Files**: `src/components/judge/ScoringPanel.tsx`, `src/components/organiser/TieManagerScreen.tsx`, `src/lib/offlineQueue.ts`, `src/lib/tieDecisionEngine.ts`, `src/lib/supabase.ts`, `sql/17.8.6-recompete-grades.sql`

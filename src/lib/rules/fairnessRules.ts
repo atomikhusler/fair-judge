@@ -14,7 +14,7 @@ import type {
   SupabaseScore,
   TieBreakerMethod,
 } from '../supabaseTypes';
-import { calculateRankings } from '../tieBreakerEngine';
+import { computeOlympicAverage } from '../tieDecisionEngine';
 import { getActiveAssignedJudges, getActiveEnrolledParticipants } from './eventRules';
 import type {
   DedupedEventData,
@@ -96,8 +96,15 @@ export function buildDeduplicatedEventData(
 
     for (let idx = 0; idx < eventRawScores.length; idx++) {
       const score = eventRawScores[idx];
+      if (!score) continue;
       if (!activeJudgeById.has(score.judge_id)) continue;
       if (!activeParticipantById.has(score.participant_id)) continue;
+      const payload = score.score_payload as { is_absent?: boolean } | undefined;
+      if (payload?.is_absent === true) continue;
+      const rawTotal = score.total_score as unknown;
+      if (rawTotal === null || rawTotal === undefined) continue;
+      if (typeof rawTotal === 'string' && rawTotal.trim() === '') continue;
+      if (!Number.isFinite(Number(rawTotal))) continue;
 
       let judgeScores = byParticipantJudge.get(score.participant_id);
       if (!judgeScores) {
@@ -270,13 +277,13 @@ export function computeEventTieBreakerSuggestions(
     let entries: TieBreakerSuggestedEntry[] = [];
 
     if (allHaveAtLeast3Judges) {
-      const olympicRanked = calculateRankings(
-        tiedParticipants,
-        tiedScores,
-        ctx.activeAssignedJudgesCount,
-        'olympic',
-        true
-      );
+      const olympicRanked = tiedParticipants
+        .map((p) => {
+          const pScores = tiedScores.filter((s) => s.participant_id === p.id);
+          const trimmed = computeOlympicAverage(pScores);
+          return { id: p.id, avgScore: trimmed ?? 0 };
+        })
+        .sort((a, b) => b.avgScore - a.avgScore);
       if (hasScoreSeparation(olympicRanked, TIE_BREAKER_SEPARATION_EPSILON)) {
         resolution = 'olympic';
         entries = buildSuggestedEntries(
@@ -289,13 +296,20 @@ export function computeEventTieBreakerSuggestions(
     }
 
     if (resolution === 'manual_required') {
-      const precisionRanked = calculateRankings(
-        tiedParticipants,
-        tiedScores,
-        ctx.activeAssignedJudgesCount,
-        'manual',
-        true
-      );
+      const precisionRanked = tiedParticipants
+        .map((p) => {
+          const pScores = tiedScores.filter((s) => s.participant_id === p.id);
+          const avg4 =
+            pScores.length > 0
+              ? Number(
+                  (
+                    pScores.reduce((acc, s) => acc + Number(s.total_score), 0) / pScores.length
+                  ).toFixed(4)
+                )
+              : 0;
+          return { id: p.id, avgScore: avg4 };
+        })
+        .sort((a, b) => b.avgScore - a.avgScore);
       if (hasScoreSeparation(precisionRanked, TIE_BREAKER_SEPARATION_EPSILON)) {
         resolution = 'precision_4dp';
         entries = buildSuggestedEntries(

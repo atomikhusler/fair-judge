@@ -27,6 +27,10 @@ function parseScoreTimestamp(createdAt?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+export function roundScore2(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
 export function computeRankings(
   participants: SupabaseParticipant[],
   scores: SupabaseScore[],
@@ -35,12 +39,14 @@ export function computeRankings(
   tieBreakerEnabled: boolean = false
 ): RankedParticipantItem[] {
   void assignedJudgesCount;
+  void method;
+  void tieBreakerEnabled;
 
   // 1. Active participants only
   const activeParticipants = participants.filter((p) => p.is_active !== false);
 
-  // 2. Deduplicate scores to latest row per (participant_id, judge_id) by created_at;
-  //    skip null, undefined, or non-numeric total_score values.
+  // 2. Deduplicate scores to latest valid row per (participant_id, judge_id) by created_at;
+  //    skip null, undefined, non-numeric total_score, and explicit is_absent rows.
   const latestByPair = new Map<
     string,
     { score: SupabaseScore; ts: number; order: number }
@@ -49,6 +55,8 @@ export function computeRankings(
   for (let i = 0; i < scores.length; i++) {
     const s = scores[i];
     if (!s || !s.participant_id || !s.judge_id) continue;
+    const payload = s.score_payload as { is_absent?: boolean } | undefined;
+    if (payload?.is_absent === true) continue;
     const raw = s.total_score as unknown;
     if (raw === null || raw === undefined) continue;
     if (typeof raw === 'string' && raw.trim() === '') continue;
@@ -84,20 +92,8 @@ export function computeRankings(
 
     let computedAverage = 0;
     if (judgeCount > 0) {
-      if (tieBreakerEnabled && method === 'olympic' && judgeCount >= 3) {
-        // Olympic Trimming: Sort and drop highest & lowest judge marks
-        const sorted = [...pScores].sort((a, b) => a.total_score - b.total_score);
-        const trimmed = sorted.slice(1, sorted.length - 1);
-        const sum = trimmed.reduce((acc, s) => acc + s.total_score, 0);
-        computedAverage = Number((sum / trimmed.length).toFixed(2));
-      } else if (tieBreakerEnabled && method === 'manual') {
-        // Legacy 4-decimal precision fallback (retained for backward compatibility)
-        const sum = pScores.reduce((acc, s) => acc + s.total_score, 0);
-        computedAverage = Number((sum / judgeCount).toFixed(4));
-      } else {
-        const sum = pScores.reduce((acc, s) => acc + s.total_score, 0);
-        computedAverage = Number((sum / judgeCount).toFixed(2));
-      }
+      const sum = pScores.reduce((acc, s) => acc + s.total_score, 0);
+      computedAverage = roundScore2(sum / judgeCount);
     }
 
     return {
@@ -108,7 +104,7 @@ export function computeRankings(
     };
   });
 
-  // Sort scored participants strictly before absentees (judgeCount === 0), then by avgScore desc
+  // Sort scored participants strictly before unscored/absent (judgeCount === 0), then by avgScore desc
   rawList.sort((a, b) => {
     const aScored = a.judgeCount > 0 ? 1 : 0;
     const bScored = b.judgeCount > 0 ? 1 : 0;
@@ -116,8 +112,8 @@ export function computeRankings(
     return b.avgScore - a.avgScore;
   });
 
-  // Standard competition ranking (1, 2, 2, 4): unresolved ties always share a rank.
-  // Absent participants (judgeCount === 0) keep rank 0.
+  // Standard competition ranking (1, 2, 2, 4): ties always share a rank.
+  // Unscored / absent participants (judgeCount === 0) keep rank 0.
   let currentRank = 1;
   return rawList.map((item, index) => {
     if (item.judgeCount === 0) {

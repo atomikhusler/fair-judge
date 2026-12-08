@@ -353,6 +353,9 @@ function sanitizeProjectorResultPayload(raw: any): TieRoundResultPayload {
     out.submitted_judge_count = Number(raw.submitted_judge_count);
   }
   if (Number.isFinite(Number(raw.total_grades))) out.total_grades = Number(raw.total_grades);
+  if (raw.shared_first_mode === 'continuous' || raw.shared_first_mode === 'standard') {
+    out.shared_first_mode = raw.shared_first_mode;
+  }
   if (Array.isArray(raw.placements)) {
     out.placements = raw.placements
       .map(sanitizeProjectorPlacement)
